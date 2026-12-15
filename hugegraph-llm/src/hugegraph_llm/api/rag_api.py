@@ -19,6 +19,9 @@ import asyncio
 import json
 import os
 import uuid
+from contextlib import aclosing
+from typing import Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
@@ -34,12 +37,103 @@ from hugegraph_llm.api.models.rag_requests import (
     RerankerConfigRequest,
 )
 from hugegraph_llm.api.models.rag_response import RAGResponse
-from hugegraph_llm.config import huge_settings, llm_settings, prompt
+from hugegraph_llm.config import huge_settings, prompt
 from hugegraph_llm.flows import FlowName
 from hugegraph_llm.flows.scheduler import SchedulerSingleton
 from hugegraph_llm.middleware.middleware import get_trace_id
 from hugegraph_llm.utils.graph_index_utils import get_vertex_details
 from hugegraph_llm.utils.log import log
+
+_GRAPH_CONFIG_FIELD_MAP = {
+    "url": "graph_url",
+    "graph": "graph_name",
+    "user": "graph_user",
+    "pwd": "graph_pwd",
+    "gs": "graph_space",
+}
+
+
+def _request_graph_connection(req):
+    client_config = getattr(req, "client_config", None)
+    values = {
+        "url": huge_settings.graph_url,
+        "graph": huge_settings.graph_name,
+        "user": huge_settings.graph_user,
+        "pwd": huge_settings.graph_pwd,
+        "graphspace": huge_settings.graph_space,
+    }
+    if client_config is None:
+        return values
+    if "url" in client_config.model_fields_set:
+        if _normalize_graph_url(client_config.url) != _normalize_graph_url(values["url"]):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Request graph URL must match the configured HugeGraph URL.",
+            )
+    configured_targets = {
+        "graph": values["graph"],
+        "gs": values["graphspace"],
+    }
+    for request_field, configured_value in configured_targets.items():
+        if (
+            request_field in client_config.model_fields_set
+            and getattr(client_config, request_field) != configured_value
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Request {request_field} must match the configured HugeGraph target.",
+            )
+    configured_credentials = {
+        "user": values["user"],
+        "pwd": values["pwd"],
+    }
+    for request_field, configured_value in configured_credentials.items():
+        if (
+            request_field in client_config.model_fields_set
+            and getattr(client_config, request_field) != configured_value
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Request {request_field} must match the configured HugeGraph credentials.",
+            )
+    for request_field in _GRAPH_CONFIG_FIELD_MAP:
+        if request_field == "url":
+            continue
+        if request_field in client_config.model_fields_set:
+            connection_field = "graphspace" if request_field == "gs" else request_field
+            values[connection_field] = getattr(client_config, request_field)
+    return values
+
+
+def _normalize_graph_url(url: str) -> str:
+    raw_url = str(url).strip()
+    if "://" not in raw_url:
+        raw_url = f"http://{raw_url}"
+    try:
+        parsed = urlsplit(raw_url)
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("not an absolute HTTP(S) URL")
+        port = parsed.port
+        hostname = (parsed.hostname or "").lower()
+        if not hostname:
+            raise ValueError("missing hostname")
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Graph URL must be a valid absolute HTTP(S) URL.",
+        ) from exc
+    authority = f"[{hostname}]" if ":" in hostname else hostname
+    default_port = 80 if parsed.scheme.lower() == "http" else 443
+    if port is not None and port != default_port:
+        authority += f":{port}"
+    return f"{parsed.scheme.lower()}://{authority}{parsed.path.rstrip('/')}"
 
 
 def _async_routes_enabled() -> bool:
@@ -92,7 +186,7 @@ def rag_http_api(
         graph_search = req.graph_only or req.graph_vector_answer
         vector_search = req.vector_only or req.graph_vector_answer
         scheduler = SchedulerSingleton.get_instance()
-        async for item in scheduler.schedule_stream_flow(
+        stream = scheduler.schedule_stream_flow(
             flow_key,
             query=req.query,
             vector_search=vector_search,
@@ -114,19 +208,21 @@ def rag_http_api(
             topk_return_results=req.topk_return_results,
             vector_dis_threshold=req.vector_dis_threshold,
             topk_per_keyword=req.topk_per_keyword,
-        ):
-            # operator 源头 yield (answer_type, token_delta)；post_deal_stream 透传，
-            # 这里直接转发给 SSE adapter。
-            if isinstance(item, tuple) and len(item) == 2:
-                yield item
-            elif isinstance(item, dict):
-                # 控制 / 元数据通道：error / warning / metadata 等非 token 状态
-                # 直接透传给 adapter（``rag_stream_generator``）解释。post_deal_stream
-                # 在 stream_generator 缺失时 yield {"error": ...} 也走这条路径。
-                yield item
-            else:
-                # 兼容兜底：忽略其他形态
-                log.warning("ignored unexpected stream item type=%s", type(item).__name__)
+        )
+        async with aclosing(stream):
+            async for item in stream:
+                # operator 源头 yield (answer_type, token_delta)；post_deal_stream 透传，
+                # 这里直接转发给 SSE adapter。
+                if isinstance(item, tuple) and len(item) == 2:
+                    yield item
+                elif isinstance(item, dict):
+                    # 控制 / 元数据通道：error / warning / metadata 等非 token 状态
+                    # 直接透传给 adapter（``rag_stream_generator``）解释。post_deal_stream
+                    # 在 stream_generator 缺失时 yield {"error": ...} 也走这条路径。
+                    yield item
+                else:
+                    # 兼容兜底：忽略其他形态
+                    log.warning("ignored unexpected stream item type=%s", type(item).__name__)
 
     @router.post("/rag/stream", status_code=status.HTTP_200_OK)
     async def rag_answer_stream_api(req: RAGRequest, request: Request):
@@ -137,7 +233,6 @@ def rag_http_api(
         - 错误以 ``event: error`` 行下发，附 trace_id；不返回 5xx
         - 流尾发 ``data: [DONE]\\n\\n``
         """
-        set_graph_config(req)
         if not req.query or not str(req.query).strip():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -160,22 +255,18 @@ def rag_http_api(
 
         async def event_generator():
             try:
-                async for line in rag_stream_generator(
-                    delta_stream,
-                    trace_id=trace_id,
-                    is_disconnected=request.is_disconnected,
-                ):
-                    yield line
+                async with aclosing(
+                    rag_stream_generator(
+                        delta_stream,
+                        trace_id=trace_id,
+                        is_disconnected=request.is_disconnected,
+                    )
+                ) as stream:
+                    async for line in stream:
+                        yield line
             except asyncio.CancelledError:
                 log.info("client cancelled streaming, trace_id=%s", trace_id)
                 raise
-            finally:
-                # 显式关闭上游 generator，触发 answer_synthesize 的 finally
-                # 取消 pending LLM streaming task（见需求 1.3）。
-                try:
-                    await delta_stream.aclose()
-                except Exception:  # noqa: BLE001
-                    pass
 
         return StreamingResponse(
             event_generator(),
@@ -202,7 +293,6 @@ def rag_http_api(
         }
 
     def _validate_rag_request(req: RAGRequest):
-        set_graph_config(req)
         # Basic parameter validation: empty query => 400
         if not req.query or not str(req.query).strip():
             raise HTTPException(
@@ -254,16 +344,7 @@ def rag_http_api(
             result = _invoke_rag_answer(req)
             return _build_rag_answer_response(req, result)
 
-    def set_graph_config(req):
-        if req.client_config:
-            huge_settings.graph_url = req.client_config.url
-            huge_settings.graph_name = req.client_config.graph
-            huge_settings.graph_user = req.client_config.user
-            huge_settings.graph_pwd = req.client_config.pwd
-            huge_settings.graph_space = req.client_config.gs
-
     def _validate_graph_rag_request(req: GraphRAGRequest):
-        set_graph_config(req)
         if not req.query or not str(req.query).strip():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -358,55 +439,81 @@ def rag_http_api(
         res = apply_graph_conf(req.url, req.graph, req.user, req.pwd, req.gs, origin_call="http")
         return generate_response(RAGResponse(status_code=res, message="Missing Value"))
 
-    # TODO: restructure the implement of llm to three types, like "/config/chat_llm"
+    def save_model(callback, *args, **kwargs):
+        try:
+            res = callback(*args, origin_call="http", **kwargs)
+        except (ValueError, TypeError):
+            raise HTTPException(
+                400, detail="Invalid configuration. Check the fields and destination/key pairing."
+            ) from None
+        except OSError:
+            raise HTTPException(503, detail="Configuration could not be saved. Check storage permissions.") from None
+        if not 200 <= res < 300:
+            raise HTTPException(400, detail="Configuration was not saved.")
+        return {"message": "Configuration saved."}
+
     @router.post("/config/llm", status_code=status.HTTP_201_CREATED)
     def llm_config_api(req: LLMConfigRequest):
-        llm_settings.llm_type = req.llm_type
-
-        if req.llm_type == "openai":
-            res = apply_llm_conf(
-                req.api_key,
-                req.api_base,
-                req.language_model,
-                req.max_tokens,
-                origin_call="http",
-            )
-        else:
-            res = apply_llm_conf(req.host, req.port, req.language_model, None, origin_call="http")
-        return generate_response(RAGResponse(status_code=res, message="Missing Value"))
+        key, base = (req.host, req.port) if req.llm_type == "ollama/local" else (req.api_key, req.api_base)
+        return save_model(
+            apply_llm_conf,
+            req.role,
+            key,
+            base,
+            req.language_model,
+            req.max_tokens,
+            clear_api_key=req.clear_api_key,
+            provider=req.llm_type,
+        )
 
     @router.post("/config/embedding", status_code=status.HTTP_201_CREATED)
     def embedding_config_api(req: LLMConfigRequest):
-        llm_settings.embedding_type = req.llm_type
-
-        if req.llm_type == "openai":
-            res = apply_embedding_conf(req.api_key, req.api_base, req.language_model, origin_call="http")
-        else:
-            res = apply_embedding_conf(req.host, req.port, req.language_model, origin_call="http")
-        return generate_response(RAGResponse(status_code=res, message="Missing Value"))
+        key, base = (req.host, req.port) if req.llm_type == "ollama/local" else (req.api_key, req.api_base)
+        return save_model(
+            apply_embedding_conf, key, base, req.language_model, clear_api_key=req.clear_api_key, provider=req.llm_type
+        )
 
     @router.post("/config/rerank", status_code=status.HTTP_201_CREATED)
     def rerank_config_api(req: RerankerConfigRequest):
-        llm_settings.reranker_type = req.reranker_type
+        return save_model(
+            apply_reranker_conf,
+            req.api_key,
+            req.reranker_model,
+            req.cohere_base_url,
+            clear_api_key=req.clear_api_key,
+            provider=req.reranker_type,
+        )
 
-        if req.reranker_type == "cohere":
-            res = apply_reranker_conf(req.api_key, req.reranker_model, req.cohere_base_url, origin_call="http")
-        elif req.reranker_type == "siliconflow":
-            res = apply_reranker_conf(req.api_key, req.reranker_model, None, origin_call="http")
-        else:
-            res = status.HTTP_501_NOT_IMPLEMENTED
-        return generate_response(RAGResponse(status_code=res, message="Missing Value"))
+    @router.post("/config/model/{role}/test")
+    def test_model_config_api(role: Literal["chat", "extract", "text2gql", "embedding", "reranker"]):
+        from hugegraph_llm.demo.rag_demo.configs_block import test_saved_model
+
+        try:
+            test_saved_model(role)
+        except Exception as exc:
+            raise HTTPException(
+                502, detail=f"Connection test failed ({type(exc).__name__}). Saved configuration is unchanged."
+            ) from None
+        return {"message": "Connection test successful."}
+
+    @router.post("/config/llm/{role}/use-chat")
+    def inherit_chat_api(role: Literal["extract", "text2gql"]):
+        from hugegraph_llm.demo.rag_demo.configs_block import use_chat_connection
+
+        return save_model(use_chat_connection, role, True)
 
     def _invoke_text2gremlin(req: GremlinGenerateRequest):
         output_types_str_list = None
         if req.output_types:
             output_types_str_list = [ot.value for ot in req.output_types]
+        graph_connection = _request_graph_connection(req)
         return gremlin_generate_selective_func(
             inp=req.query,
             example_num=req.example_num,
-            schema_input=huge_settings.graph_name,
-            gremlin_prompt_input=req.gremlin_prompt,
+            schema_input=graph_connection["graph"],
+            gremlin_prompt_input=req.gremlin_prompt or prompt.gremlin_generate_prompt,
             requested_outputs=output_types_str_list,
+            graph_client_config=graph_connection,
         )
 
     if _async_routes_enabled():
@@ -419,7 +526,6 @@ def rag_http_api(
             text2gremlin request.
             """
             try:
-                set_graph_config(req)
                 if not req.query or not str(req.query).strip():
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
@@ -440,7 +546,6 @@ def rag_http_api(
         @router.post("/text2gremlin", status_code=status.HTTP_200_OK)
         def text2gremlin_api(req: GremlinGenerateRequest):
             try:
-                set_graph_config(req)
                 if not req.query or not str(req.query).strip():
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,

@@ -18,7 +18,11 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from hugegraph_llm.operators.hugegraph_op.schema_manager import SchemaManager
+
+pytestmark = [pytest.mark.unit]
 
 
 class TestSchemaManager(unittest.TestCase):
@@ -87,6 +91,72 @@ class TestSchemaManager(unittest.TestCase):
         self.assertEqual(self.schema_manager.client, self.mock_client)
         self.assertEqual(self.schema_manager.schema, self.mock_schema)
 
+    @patch("hugegraph_llm.operators.hugegraph_op.schema_manager.PyHugeClient")
+    @patch("hugegraph_llm.operators.hugegraph_op.schema_manager.huge_settings")
+    def test_init_uses_request_local_connection_settings(self, mock_settings, mock_client_class):
+        mock_settings.graph_url = "default:8080"
+        mock_settings.graph_user = "default_user"
+        mock_settings.graph_pwd = "default_pwd"
+        mock_settings.graph_space = "default_space"
+
+        SchemaManager(
+            "custom_graph",
+            connection={
+                "url": "10.0.0.1:8080",
+                "user": "admin",
+                "pwd": "secret",
+                "graphspace": "space_a",
+            },
+        )
+
+        mock_client_class.assert_called_once_with(
+            url="10.0.0.1:8080",
+            graph="custom_graph",
+            user="admin",
+            pwd="secret",
+            graphspace="space_a",
+        )
+
+    @patch("hugegraph_llm.operators.hugegraph_op.schema_manager.PyHugeClient")
+    @patch("hugegraph_llm.operators.hugegraph_op.schema_manager.huge_settings")
+    def test_init_request_config_does_not_inherit_global_graphspace(self, mock_settings, mock_client_class):
+        mock_settings.graph_url = "default:8080"
+        mock_settings.graph_user = "default_user"
+        mock_settings.graph_pwd = "default_pwd"
+        mock_settings.graph_space = "global_space"
+
+        SchemaManager(
+            "custom_graph",
+            connection={
+                "url": "10.0.0.1:8080",
+                "user": "admin",
+                "pwd": "secret",
+                "graphspace": None,
+            },
+        )
+
+        _, kwargs = mock_client_class.call_args
+        assert kwargs["graphspace"] is None
+        assert kwargs["url"] == "10.0.0.1:8080"
+
+    @patch("hugegraph_llm.operators.hugegraph_op.schema_manager.PyHugeClient")
+    @patch("hugegraph_llm.operators.hugegraph_op.schema_manager.huge_settings")
+    def test_init_falls_back_to_globals_without_connection(self, mock_settings, mock_client_class):
+        mock_settings.graph_url = "default:8080"
+        mock_settings.graph_user = "default_user"
+        mock_settings.graph_pwd = "default_pwd"
+        mock_settings.graph_space = "global_space"
+
+        SchemaManager("custom_graph")
+
+        mock_client_class.assert_called_once_with(
+            url="default:8080",
+            graph="custom_graph",
+            user="default_user",
+            pwd="default_pwd",
+            graphspace="global_space",
+        )
+
     def test_simple_schema_with_full_schema(self):
         """Test simple_schema method with a full schema."""
         # Call the method
@@ -136,7 +206,7 @@ class TestSchemaManager(unittest.TestCase):
     def test_run_with_valid_schema(self):
         """Test run method with a valid schema."""
         # Setup mock to return the sample schema
-        self.mock_schema.getSchema.return_value = self.sample_schema
+        self.mock_schema.get_schema.return_value = self.sample_schema
 
         # Call the run method
         context = {}
@@ -151,7 +221,7 @@ class TestSchemaManager(unittest.TestCase):
         """Test run method with an empty schema."""
         # Setup mock to return empty schema
         empty_schema = {"vertexlabels": [], "edgelabels": []}
-        self.mock_schema.getSchema.return_value = empty_schema
+        self.mock_schema.get_schema.return_value = empty_schema
 
         # Call the run method and expect an exception
         with self.assertRaises(Exception) as cm:
@@ -160,10 +230,19 @@ class TestSchemaManager(unittest.TestCase):
         # Verify the exception message
         self.assertIn(f"Cannot get {self.graph_name}'s schema from HugeGraph!", str(cm.exception))
 
+    def test_run_with_none_schema(self):
+        """Test run method when HugeGraph returns an invalid schema payload."""
+        self.mock_schema.get_schema.return_value = None
+
+        with self.assertRaises(ValueError) as cm:
+            self.schema_manager.run({})
+
+        self.assertIn(f"Cannot get {self.graph_name}'s schema from HugeGraph!", str(cm.exception))
+
     def test_run_with_existing_context(self):
         """Test run method with an existing context."""
         # Setup mock to return the sample schema
-        self.mock_schema.getSchema.return_value = self.sample_schema
+        self.mock_schema.get_schema.return_value = self.sample_schema
 
         # Call the run method with an existing context
         existing_context = {"existing_key": "existing_value"}
@@ -178,7 +257,7 @@ class TestSchemaManager(unittest.TestCase):
     def test_run_with_none_context(self):
         """Test run method with None context."""
         # Setup mock to return the sample schema
-        self.mock_schema.getSchema.return_value = self.sample_schema
+        self.mock_schema.get_schema.return_value = self.sample_schema
 
         # Call the run method with None context
         result = self.schema_manager.run(None)

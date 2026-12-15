@@ -1,5 +1,6 @@
 # Stage 1: Build stage (Isolating the build env)
-FROM python:3.10.16-bookworm AS builder
+ARG PYTHON_VERSION=3.12
+FROM python:${PYTHON_VERSION}-bookworm AS builder
 
 WORKDIR /build/
 
@@ -17,11 +18,11 @@ RUN apt update && \
     uv sync --extra nk-llm && \
     cd hugegraph-llm/src && \
     export PYTHONPATH=/build/hugegraph-llm/src && \
-    python -m nuitka --follow-imports --standalone --include-package-data=safehttpx,groovy,gradio,litellm,jieba --include-module=hugegraph_llm.demo.rag_demo.app,litellm.litellm_core_utils.tokenizers --include-data-dir=./hugegraph_llm/resources=hugegraph_llm/resources ./hugegraph_llm/demo/rag_demo/app.py && \
+    python -m nuitka --follow-imports --standalone --include-package-data=safehttpx,groovy,gradio,jieba --include-module=hugegraph_llm.demo.rag_demo.app --include-data-dir=./hugegraph_llm/resources=hugegraph_llm/resources ./hugegraph_llm/demo/rag_demo/app.py && \
     mv app.* ..
 
 # Stage 2: Runtime stage
-FROM python:3.10.16-slim-bookworm
+FROM python:${PYTHON_VERSION}-slim-bookworm
 LABEL maintainer="HugeGraph Docker Maintainers <dev@hugegraph.apache.org>"
 
 # Create non-root user & install 'curl' for healthcheck

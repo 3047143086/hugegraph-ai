@@ -450,3 +450,91 @@ async def test_no_chunk_equals_cumulative_typical_sequence():
         "若 producer 在 yield 累计快照、adapter 自动反推 delta，则 full == 'Hello world!'。"
         "这违背 design.md §1.4 '禁止反推 delta' 的契约 —— delta 必须由源头 producer 给出。"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter", [rag_stream_generator, accumulate])
+async def test_closing_adapter_closes_its_source_immediately(adapter):
+    import asyncio
+
+    closed = asyncio.Event()
+
+    async def source():
+        try:
+            yield ("raw_answer", "first")
+            yield ("raw_answer", "second")
+        finally:
+            closed.set()
+
+    stream = adapter(source())
+    await anext(stream)
+    await stream.aclose()
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_disconnected_client_closes_source_before_completion():
+    import asyncio
+
+    closed = asyncio.Event()
+
+    async def source():
+        try:
+            yield ("raw_answer", "first")
+            yield ("raw_answer", "second")
+        finally:
+            closed.set()
+
+    async def disconnected():
+        return True
+
+    await _collect(rag_stream_generator(source(), is_disconnected=disconnected))
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter", [rag_stream_generator, accumulate])
+async def test_cancellation_closes_source_before_loop_shutdown(adapter):
+    import asyncio
+
+    waiting = asyncio.Event()
+    closed = asyncio.Event()
+    never = asyncio.Event()
+
+    async def source():
+        try:
+            yield ("raw_answer", "first")
+            waiting.set()
+            await never.wait()
+        finally:
+            closed.set()
+
+    async def consume():
+        async for _ in adapter(source()):
+            pass
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(waiting.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter", [rag_stream_generator, accumulate])
+async def test_iterable_without_aclose_is_supported(adapter):
+    class NonClosableIterator:
+        def __init__(self):
+            self.items = iter([("raw_answer", "one")])
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self.items)
+            except StopIteration:
+                raise StopAsyncIteration from None
+
+    assert [item async for item in adapter(NonClosableIterator())]

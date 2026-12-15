@@ -444,3 +444,130 @@ async def test_rag_stream_metadata_event_passed_through(monkeypatch):
         c["choices"][0]["delta"].get("content", "") for c in chunks if c["choices"][0]["finish_reason"] is None
     )
     assert contents == "hello world"
+
+
+async def _real_streaming_stack(monkeypatch, provider):
+    """Exercise real routing, scheduling, flow cleanup, and synthesis without external services."""
+    from types import SimpleNamespace
+
+    from hugegraph_llm.api import rag_api as rag_api_mod
+    from hugegraph_llm.flows import FlowName
+    from hugegraph_llm.flows.common import BaseFlow
+    from hugegraph_llm.flows.scheduler import Scheduler
+    from hugegraph_llm.operators.llm_op.answer_synthesize import AnswerSynthesize
+
+    synth = AnswerSynthesize(llm=provider, question="q", raw_answer=True, vector_only_answer=False)
+    state = SimpleNamespace(stream_generator=synth.run_streaming({"query": "q"}))
+    state.to_json = lambda: {"stream_generator": state.stream_generator}
+    workflow_input = SimpleNamespace(stream=False)
+    status = SimpleNamespace(isErr=lambda: False)
+
+    class Pipeline:
+        def getGParamWithNoEmpty(self, name):
+            return {"wkflow_state": state, "wkflow_input": workflow_input}[name]
+
+        def init(self):
+            return status
+
+        def run(self):
+            return status
+
+    pipeline = Pipeline()
+
+    class Flow(BaseFlow):
+        def prepare(self, prepared_input, **kwargs):
+            pass
+
+        def build_flow(self, **kwargs):
+            return pipeline
+
+        def post_deal(self, **kwargs):
+            pass
+
+    returned = []
+    manager = SimpleNamespace(fetch=lambda: None, add=returned.append)
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.pipeline_pool = {FlowName.RAG_RAW: {"manager": manager, "flow": Flow()}}
+    monkeypatch.setattr(rag_api_mod.SchedulerSingleton, "get_instance", lambda: scheduler)
+    router = APIRouter()
+    rag_api_mod.rag_http_api(
+        router,
+        rag_answer_func=Mock(),
+        graph_rag_recall_func=Mock(),
+        apply_graph_conf=Mock(),
+        apply_llm_conf=Mock(),
+        apply_embedding_conf=Mock(),
+        apply_reranker_conf=Mock(),
+        gremlin_generate_selective_func=Mock(),
+    )
+    route = next(route for route in router.routes if route.path == "/rag/stream")
+
+    async def connected():
+        return False
+
+    request = rag_api_mod.RAGRequest(**_payload(raw_answer=True))
+    response = await route.endpoint(request, SimpleNamespace(is_disconnected=connected))
+    return response.body_iterator, state, pipeline, returned
+
+
+@pytest.mark.asyncio
+async def test_full_streaming_stack_preserves_token_order_and_closes(monkeypatch):
+    closed = asyncio.Event()
+
+    class Provider:
+        async def agenerate_streaming(self, prompt):
+            try:
+                for token in ("one", "two", "three"):
+                    yield token
+            finally:
+                closed.set()
+
+    stream, state, pipeline, returned = await _real_streaming_stack(monkeypatch, Provider())
+    lines = [line async for line in stream]
+    chunks, errors, _, done = _parse_sse_lines("".join(lines))
+    tokens = [c["choices"][0]["delta"]["content"] for c in chunks if "content" in c["choices"][0]["delta"]]
+    assert tokens == ["one", "two", "three"]
+    assert not errors and done
+    assert closed.is_set()
+    assert state.stream_generator is None
+    assert returned == [pipeline]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["close", "cancel"])
+async def test_full_streaming_stack_releases_provider_on_early_exit(monkeypatch, mode):
+    closed = asyncio.Event()
+    waiting = asyncio.Event()
+    never = asyncio.Event()
+
+    class Provider:
+        async def agenerate_streaming(self, prompt):
+            try:
+                yield "first"
+                waiting.set()
+                await never.wait()
+            finally:
+                closed.set()
+
+    stream, state, pipeline, returned = await _real_streaming_stack(monkeypatch, Provider())
+    first = await anext(stream)
+    assert '"content": "first"' in first
+    if mode == "close":
+        await asyncio.wait_for(waiting.wait(), 1)
+        await stream.aclose()
+    else:
+        started = asyncio.Event()
+
+        async def get_next():
+            started.set()
+            return await anext(stream)
+
+        task = asyncio.create_task(get_next())
+        await asyncio.wait_for(started.wait(), 1)
+        await asyncio.wait_for(waiting.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert closed.is_set()
+    assert state.stream_generator is None
+    assert returned == [pipeline]

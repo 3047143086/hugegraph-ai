@@ -1,0 +1,34 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#     http://www.apache.org/licenses/LICENSE-2.0
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Compatibility exports for the shared extraction runtime."""
+
+from hugegraph_llm_sdk.extraction_runtime.review import (
+    ChunkInput,
+    ChunkResult,
+    Issue,
+    ReviewResult,
+    run_chunk,
+    run_chunks,
+)
+from hugegraph_llm_sdk.extraction_runtime.review import ExtractionOptions as CoreExtractionOptions
+from pydantic import Field
+
+
+class ExtractionOptions(CoreExtractionOptions):
+    """Retain the legacy application's four-worker batch default."""
+
+    max_workers: int = Field(default=4, ge=1, le=8, strict=True)
+
+
+__all__ = ["ChunkInput", "ChunkResult", "ExtractionOptions", "Issue", "ReviewResult", "run_chunk", "run_chunks"]

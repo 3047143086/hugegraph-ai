@@ -19,9 +19,10 @@ from enum import Enum
 from typing import List, Literal, Optional
 
 from fastapi import Query
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from hugegraph_llm.config import prompt
+LLMProviderType = Literal["openai", "ollama/local"]
+RerankerProviderType = Literal["cohere", "siliconflow"]
 
 
 class GraphConfigRequest(BaseModel):
@@ -29,7 +30,7 @@ class GraphConfigRequest(BaseModel):
     graph: str = Query("hugegraph", description="hugegraph client name.")
     user: str = Query("", description="hugegraph client user.")
     pwd: str = Query("", description="hugegraph client pwd.")
-    gs: str = None
+    gs: Optional[str] = None
 
 
 class RAGRequest(BaseModel):
@@ -58,19 +59,20 @@ class RAGRequest(BaseModel):
     client_config: Optional[GraphConfigRequest] = Query(None, description="hugegraph server config.")
 
     # Keep prompt params in the end
-    answer_prompt: Optional[str] = Query(prompt.answer_prompt, description="Prompt to guide the answer generation.")
+    answer_prompt: Optional[str] = Query(
+        None, description="Prompt to guide the answer generation (defaults to the current configured prompt)."
+    )
     keywords_extract_prompt: Optional[str] = Query(
-        prompt.keywords_extract_prompt,
-        description="Prompt for extracting keywords from query.",
+        None,
+        description="Prompt for extracting keywords from query (defaults to the current configured prompt).",
     )
     gremlin_tmpl_num: int = Query(1, description="Number of Gremlin templates to use.")
     gremlin_prompt: Optional[str] = Query(
-        prompt.gremlin_generate_prompt,
-        description="Prompt for the Text2Gremlin query.",
+        None,
+        description="Prompt for the Text2Gremlin query (defaults to the current configured prompt).",
     )
 
 
-# TODO: import the default value of prompt.* dynamically
 class GraphRAGRequest(BaseModel):
     query: str = Query(..., description="Query you want to ask")
     # Graph Configs
@@ -98,30 +100,32 @@ class GraphRAGRequest(BaseModel):
     near_neighbor_first: bool = Query(False, description="Prioritize near neighbors in the search results.")
     custom_priority_info: str = Query("", description="Custom information to prioritize certain results.")
     gremlin_prompt: Optional[str] = Query(
-        prompt.gremlin_generate_prompt,
-        description="Prompt for the Text2Gremlin query.",
+        None,
+        description="Prompt for the Text2Gremlin query (defaults to the current configured prompt).",
     )
 
 
 class LLMConfigRequest(BaseModel):
-    llm_type: str
-    # The common parameters shared by OpenAI, LiteLLM,
-    # and OLLAMA platforms.
-    api_key: str
-    api_base: str
+    role: Literal["chat", "extract", "text2gql"] = "chat"
+    clear_api_key: bool = False
+    llm_type: LLMProviderType
+    # The common parameters shared by OpenAI-compatible and Ollama platforms.
+    api_key: Optional[str] = None
+    api_base: Optional[str] = None
     language_model: str
     # Openai-only properties
-    max_tokens: str = None
+    max_tokens: Optional[int] = Field(default=None, ge=1)
     # ollama-only properties
     # TODO: replace to url later
-    host: str = None
-    port: str = None
+    host: Optional[str] = None
+    port: Optional[int] = Field(default=None, ge=1, le=65535)
 
 
 class RerankerConfigRequest(BaseModel):
+    clear_api_key: bool = False
     reranker_model: str
-    reranker_type: str
-    api_key: str
+    reranker_type: RerankerProviderType
+    api_key: Optional[str] = None
     cohere_base_url: Optional[str] = None
 
 
@@ -142,8 +146,8 @@ class GremlinGenerateRequest(BaseModel):
     query: str
     example_num: Optional[int] = Query(0, description="Number of Gremlin templates to use.(0 means no templates)")
     gremlin_prompt: Optional[str] = Query(
-        prompt.gremlin_generate_prompt,
-        description="Prompt for the Text2Gremlin query.",
+        None,
+        description="Prompt for the Text2Gremlin query (defaults to the current configured prompt).",
     )
     client_config: Optional[GraphConfigRequest] = Query(None, description="hugegraph server config.")
     output_types: Optional[List[GremlinOutputType]] = Query(
@@ -164,3 +168,36 @@ class GremlinGenerateRequest(BaseModel):
             if missing:
                 raise ValueError(f"Prompt template is missing required placeholders: {', '.join(missing)}")
         return v
+
+
+class GraphExtractRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    text: str
+    graph_schema: Optional[str] = Field(default=None, alias="schema")
+    example_prompt: Optional[str] = None
+    language: str = "zh"
+
+
+class GraphImportRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    data: str
+    graph_schema: Optional[str] = Field(default=None, alias="schema")
+
+
+class VidEmbeddingsRefreshRequest(BaseModel):
+    # Empty bodies remain compatible with authenticated legacy callers. Clients
+    # requesting target validation must explicitly provide both fields. Null or
+    # blank graphspace identifies DEFAULT without changing stored configuration.
+    expected_graph: Optional[str] = Field(default=None, min_length=1)
+    expected_graphspace: Optional[str] = None
+
+
+class ValidatedVidEmbeddingsRefreshRequest(VidEmbeddingsRefreshRequest):
+    expected_graph: str = Field(min_length=1)
+    expected_graphspace: Optional[str] = Field(...)
+
+
+class GraphIndexInfoRequest(BaseModel):
+    pass

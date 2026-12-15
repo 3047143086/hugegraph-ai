@@ -15,205 +15,258 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import json
+"""Graph data conveniences; full entity payloads are accepted by batch operations."""
+
+from collections.abc import Mapping
 
 from pyhugegraph.api.common import HugeParamsBase
 from pyhugegraph.structure.edge_data import EdgeData
 from pyhugegraph.structure.vertex_data import VertexData
-from pyhugegraph.utils import huge_router as router
-from pyhugegraph.utils.exceptions import NotFoundError
 
 
 class GraphManager(HugeParamsBase):
-    @router.http("POST", "graph/vertices")
-    def addVertex(self, label, properties, id=None):
-        data = {}
+    @staticmethod
+    def _page_token(page, offset):
+        if offset not in (None, 0):
+            if page is not None:
+                raise ValueError("page and nonzero offset cannot be combined")
+            return None
+        return "" if page is None else page
+
+    def add_vertex(self, label, properties, id=None):
+        body = {"label": label, "properties": properties}
         if id is not None:
-            data["id"] = id
-        data["label"] = label
-        data["properties"] = properties
-        if response := self._invoke_request(data=json.dumps(data)):
-            return VertexData(response)
-        return None
+            body["id"] = id
+        return VertexData(self.request("vertex.create", body=body))
 
-    @router.http("POST", "graph/vertices/batch")
-    def addVertices(self, input_data):
-        data = []
-        for item in input_data:
-            data.append({"label": item[0], "properties": item[1]})
-        if response := self._invoke_request(data=json.dumps(data)):
-            return [VertexData({"id": item}) for item in response]
-        return None
+    def add_vertices(self, input_data):
+        body = [
+            dict(item) if isinstance(item, Mapping) else {"label": item[0], "properties": item[1]}
+            for item in input_data
+        ]
+        return [
+            VertexData(item if isinstance(item, dict) else {"id": item})
+            for item in self.request("vertex.create_batch", body=body)
+        ]
 
-    @router.http("PUT", 'graph/vertices/"{vertex_id}"?action=append')
-    def appendVertex(self, vertex_id, properties):  # pylint: disable=unused-argument
-        data = {"properties": properties}
-        if response := self._invoke_request(data=json.dumps(data)):
-            return VertexData(response)
-        return None
+    def update_vertices(self, vertices, update_strategies, *, create_if_not_exist=True):
+        return self.request(
+            "vertex.update_batch",
+            body={
+                "vertices": vertices,
+                "update_strategies": update_strategies or {},
+                "create_if_not_exist": create_if_not_exist,
+            },
+        )
 
-    @router.http("PUT", 'graph/vertices/"{vertex_id}"?action=eliminate')
-    def eliminateVertex(self, vertex_id, properties):  # pylint: disable=unused-argument
-        data = {"properties": properties}
-        if response := self._invoke_request(data=json.dumps(data)):
-            return VertexData(response)
-        return None
-
-    @router.http("GET", 'graph/vertices/"{vertex_id}"')
-    def getVertexById(self, vertex_id):  # pylint: disable=unused-argument
-        if response := self._invoke_request():
-            return VertexData(response)
-        return None
-
-    def getVertexByPage(self, label, limit, page=None, properties=None):
-        path = "graph/vertices?"
-        para = ""
-        para = para + "&label=" + label
-        if properties:
-            para = para + "&properties=" + json.dumps(properties)
-        if page:
-            para += f"&page={page}"
-        else:
-            para += "&page"
-        para = para + "&limit=" + str(limit)
-        path = path + para[1:]
-        if response := self._sess.request(path):
-            res = [VertexData(item) for item in response["vertices"]]
-            next_page = response["page"]
-            return res, next_page
-        return None, None
-
-    def getVertexByCondition(self, label="", limit=0, page=None, properties=None):
-        path = "graph/vertices?"
-        para = ""
-        if label:
-            para = para + "&label=" + label
-        if properties:
-            para = para + "&properties=" + json.dumps(properties)
-        if limit > 0:
-            para = para + "&limit=" + str(limit)
-        if page:
-            para += f"&page={page}"
-        else:
-            para += "&page"
-        path = path + para[1:]
-        if response := self._sess.request(path):
-            return [VertexData(item) for item in response["vertices"]]
-        return None
-
-    @router.http("DELETE", 'graph/vertices/"{vertex_id}"')
-    def removeVertexById(self, vertex_id):  # pylint: disable=unused-argument
-        return self._invoke_request()
-
-    @router.http("POST", "graph/edges")
-    def addEdge(self, edge_label, out_id, in_id, properties) -> EdgeData | None:
-        data = {
-            "label": edge_label,
-            "outV": out_id,
-            "inV": in_id,
-            "properties": properties,
-        }
-        if response := self._invoke_request(data=json.dumps(data)):
-            return EdgeData(response)
-        return None
-
-    @router.http("POST", "graph/edges/batch")
-    def addEdges(self, input_data) -> list[EdgeData] | None:
-        data = []
-        for item in input_data:
-            data.append(
-                {
-                    "label": item[0],
-                    "outV": item[1],
-                    "inV": item[2],
-                    "outVLabel": item[3],
-                    "inVLabel": item[4],
-                    "properties": item[5],
-                }
+    def append_vertex(self, vertex_id, properties):
+        return VertexData(
+            self.request(
+                "vertex.update_by_id",
+                path_params={"id": vertex_id},
+                params={"action": "append"},
+                body={"properties": properties},
             )
-        if response := self._invoke_request(data=json.dumps(data)):
-            return [EdgeData({"id": item}) for item in response]
-        return None
+        )
 
-    @router.http("PUT", "graph/edges/{edge_id}?action=append")
-    def appendEdge(
+    def eliminate_vertex(self, vertex_id, properties):
+        return VertexData(
+            self.request(
+                "vertex.update_by_id",
+                path_params={"id": vertex_id},
+                params={"action": "eliminate"},
+                body={"properties": properties},
+            )
+        )
+
+    def get_vertex_by_id(self, vertex_id):
+        return VertexData(self.request("vertex.get", path_params={"id": vertex_id}))
+
+    def list_vertices(self, *, label=None, properties=None, page=None, limit=None, offset=None, keep_start_p=None):
+        """Return the REST envelope, including any pagination token."""
+        return self.request(
+            "vertex.list",
+            params={
+                "label": label,
+                "properties": properties,
+                "page": page,
+                "limit": limit,
+                "offset": offset,
+                "keep_start_p": keep_start_p,
+            },
+        )
+
+    def get_vertex_by_page(self, label, limit, page=None, properties=None, **options):
+        response = self.list_vertices(
+            label=label,
+            properties=properties,
+            page=self._page_token(page, options.get("offset")),
+            limit=limit,
+            **options,
+        )
+        return [VertexData(item) for item in response["vertices"]], response.get("page")
+
+    def get_vertex_by_condition_with_page(self, label="", limit=0, page=None, properties=None, **options):
+        response = self.list_vertices(
+            label=label or None,
+            properties=properties,
+            page=self._page_token(page, options.get("offset")),
+            limit=limit if limit > 0 else None,
+            **options,
+        )
+        return [VertexData(item) for item in response["vertices"]], response.get("page")
+
+    def get_vertex_by_condition(self, label="", limit=0, page=None, properties=None, **options):
+        vertices, _ = self.get_vertex_by_condition_with_page(label, limit, page, properties, **options)
+        return vertices
+
+    def remove_vertex_by_id(self, vertex_id, *, label=None):
+        return self.request("vertex.delete", path_params={"id": vertex_id}, params={"label": label})
+
+    def add_edge(self, edge_label, out_id, in_id, properties):
+        return EdgeData(
+            self.request(
+                "edge.create", body={"label": edge_label, "outV": out_id, "inV": in_id, "properties": properties}
+            )
+        )
+
+    def add_edges(self, input_data, *, check_vertex=None):
+        body = [
+            dict(item)
+            if isinstance(item, Mapping)
+            else {
+                "label": item[0],
+                "outV": item[1],
+                "inV": item[2],
+                "outVLabel": item[3],
+                "inVLabel": item[4],
+                "properties": item[5],
+            }
+            for item in input_data
+        ]
+        return [
+            EdgeData(item if isinstance(item, dict) else {"id": item})
+            for item in self.request("edge.create_batch", body=body, params={"check_vertex": check_vertex})
+        ]
+
+    def update_edges(self, edges, update_strategies, *, create_if_not_exist=True):
+        return self.request(
+            "edge.update_batch",
+            body={
+                "edges": edges,
+                "update_strategies": update_strategies or {},
+                "create_if_not_exist": create_if_not_exist,
+            },
+        )
+
+    def append_edge(self, edge_id, properties):
+        return EdgeData(
+            self.request(
+                "edge.update_by_id",
+                path_params={"id": edge_id},
+                params={"action": "append"},
+                body={"properties": properties},
+            )
+        )
+
+    def eliminate_edge(self, edge_id, properties):
+        return EdgeData(
+            self.request(
+                "edge.update_by_id",
+                path_params={"id": edge_id},
+                params={"action": "eliminate"},
+                body={"properties": properties},
+            )
+        )
+
+    def get_edge_by_id(self, edge_id):
+        return EdgeData(self.request("edge.get", path_params={"id": edge_id}))
+
+    def list_edges(
         self,
-        edge_id,
-        properties,  # pylint: disable=unused-argument
-    ) -> EdgeData | None:
-        if response := self._invoke_request(data=json.dumps({"properties": properties})):
-            return EdgeData(response)
-        return None
-
-    @router.http("PUT", "graph/edges/{edge_id}?action=eliminate")
-    def eliminateEdge(
-        self,
-        edge_id,
-        properties,  # pylint: disable=unused-argument
-    ) -> EdgeData | None:
-        if response := self._invoke_request(data=json.dumps({"properties": properties})):
-            return EdgeData(response)
-        return None
-
-    @router.http("GET", "graph/edges/{edge_id}")
-    def getEdgeById(self, edge_id) -> EdgeData | None:  # pylint: disable=unused-argument
-        if response := self._invoke_request():
-            return EdgeData(response)
-        return None
-
-    def getEdgeByPage(
-        self,
+        *,
         label=None,
         vertex_id=None,
         direction=None,
-        limit=0,
-        page=None,
         properties=None,
+        page=None,
+        limit=None,
+        offset=None,
+        keep_start_p=None,
     ):
-        path = "graph/edges?"
-        para = ""
-        if vertex_id:
-            if direction:
-                para = para + '&vertex_id="' + vertex_id + '"&direction=' + direction
-            else:
-                raise NotFoundError("Direction can not be empty.")
-        if label:
-            para = para + "&label=" + label
-        if properties:
-            para = para + "&properties=" + json.dumps(properties)
-        if page:
-            para += f"&page={page}"
-        else:
-            para += "&page"
-        if limit > 0:
-            para = para + "&limit=" + str(limit)
-        path = path + para[1:]
-        if response := self._sess.request(path):
-            return [EdgeData(item) for item in response["edges"]], response["page"]
-        return None, None
+        return self.request(
+            "edge.list",
+            params={
+                "vertex_id": vertex_id,
+                "direction": direction,
+                "label": label,
+                "properties": properties,
+                "page": page,
+                "limit": limit,
+                "offset": offset,
+                "keep_start_p": keep_start_p,
+            },
+        )
 
-    @router.http("DELETE", "graph/edges/{edge_id}")
-    def removeEdgeById(self, edge_id) -> dict:  # pylint: disable=unused-argument
-        return self._invoke_request()
+    def get_edge_by_page(
+        self, label=None, vertex_id=None, direction=None, limit=0, page=None, properties=None, **options
+    ):
+        if vertex_id is not None and not direction:
+            raise ValueError("direction is required when vertex_id is set")
+        response = self.list_edges(
+            vertex_id=vertex_id,
+            direction=direction,
+            label=label,
+            properties=properties,
+            page=self._page_token(page, options.get("offset")),
+            limit=limit if limit > 0 else None,
+            **options,
+        )
+        return [EdgeData(item) for item in response["edges"]], response.get("page")
 
-    def getVerticesById(self, vertex_ids) -> list[VertexData] | None:
+    def remove_edge_by_id(self, edge_id, *, label=None):
+        return self.request("edge.delete", path_params={"id": edge_id}, params={"label": label})
+
+    def get_vertices_by_id(self, vertex_ids):
         if not vertex_ids:
             return []
-        path = "traversers/vertices?"
-        for vertex_id in vertex_ids:
-            path += f'ids="{vertex_id}"&'  # pylint: disable=consider-using-join
-        path = path.rstrip("&")
-        if response := self._sess.request(path):
-            return [VertexData(item) for item in response["vertices"]]
-        return None
+        return [VertexData(item) for item in self.request("vertices.list", params={"ids": vertex_ids})["vertices"]]
 
-    def getEdgesById(self, edge_ids) -> list[EdgeData] | None:
+    def get_edges_by_id(self, edge_ids):
         if not edge_ids:
             return []
-        path = "traversers/edges?"
-        for vertex_id in edge_ids:
-            path += f"ids={vertex_id}&"  # pylint: disable=consider-using-join
-        path = path.rstrip("&")
-        if response := self._sess.request(path):
-            return [EdgeData(item) for item in response["edges"]]
-        return None
+        return [EdgeData(item) for item in self.request("edges.list", params={"ids": edge_ids})["edges"]]
+
+    def vertex_shards(self, split_size):
+        return self.request("vertices.shards", params={"split_size": split_size})
+
+    def edge_shards(self, split_size):
+        return self.request("edges.shards", params={"split_size": split_size})
+
+    def scan_vertices(self, start, end, *, page=None, page_limit=None):
+        return self.request(
+            "vertices.scan", params={"start": start, "end": end, "page": page, "page_limit": page_limit}
+        )
+
+    def scan_edges(self, start, end, *, page=None, page_limit=None):
+        return self.request("edges.scan", params={"start": start, "end": end, "page": page, "page_limit": page_limit})
+
+    # Legacy public names share the canonical implementations.
+    addEdge = add_edge  # noqa: N815
+    addEdges = add_edges  # noqa: N815
+    addVertex = add_vertex  # noqa: N815
+    addVertices = add_vertices  # noqa: N815
+    appendEdge = append_edge  # noqa: N815
+    appendVertex = append_vertex  # noqa: N815
+    eliminateEdge = eliminate_edge  # noqa: N815
+    eliminateVertex = eliminate_vertex  # noqa: N815
+    getEdgeById = get_edge_by_id  # noqa: N815
+    getEdgeByPage = get_edge_by_page  # noqa: N815
+    getEdgesById = get_edges_by_id  # noqa: N815
+    getVertexByCondition = get_vertex_by_condition  # noqa: N815
+    getVertexByConditionWithPage = get_vertex_by_condition_with_page  # noqa: N815
+    getVertexById = get_vertex_by_id  # noqa: N815
+    getVertexByPage = get_vertex_by_page  # noqa: N815
+    getVerticesById = get_vertices_by_id  # noqa: N815
+    removeEdgeById = remove_edge_by_id  # noqa: N815
+    removeVertexById = remove_vertex_by_id  # noqa: N815

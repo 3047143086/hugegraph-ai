@@ -15,6 +15,7 @@
 
 import asyncio
 import threading
+from contextlib import aclosing
 from typing import Any, Dict
 
 from pycgraph import GPipeline, GPipelineManager
@@ -145,7 +146,7 @@ class Scheduler:
         """非流式异步调度入口（HTTP async 路径，Phase 3 P3-T2）。
 
         与 :meth:`schedule_flow` 等价，但把同步 ``pipeline.run()`` 推到默认线程池
-        执行（``await asyncio.to_thread(pipeline.run)``，与 P1-T0 spike 选定方案 b
+        执行（``await self._run_pipeline(pipeline)``，与 P1-T0 spike 选定方案 b
         保持一致），保证事件循环不被独占。Gradio 同步路径仍调用 :meth:`schedule_flow`。
         """
         if flow_name not in self.pipeline_pool:
@@ -161,7 +162,7 @@ class Scheduler:
                 log.error(error_msg)
                 raise RuntimeError(error_msg)
             try:
-                status = await asyncio.to_thread(pipeline.run)
+                status = await self._run_pipeline(pipeline)
                 if status.isErr():
                     error_msg = f"Error in flow execution: {status.getInfo()}"
                     log.error(error_msg)
@@ -173,7 +174,7 @@ class Scheduler:
         try:
             prepared_input = pipeline.getGParamWithNoEmpty("wkflow_input")
             flow.prepare(prepared_input, *args, **kwargs)
-            status = await asyncio.to_thread(pipeline.run)
+            status = await self._run_pipeline(pipeline)
             if status.isErr():
                 error_msg = f"Error in flow execution {status.getInfo()}"
                 log.error(error_msg)
@@ -183,13 +184,89 @@ class Scheduler:
             manager.release(pipeline)
         return res
 
+    @staticmethod
+    async def _run_pipeline(pipeline):
+        """Wait for the worker thread before returning its pipeline to the pool."""
+        task = asyncio.create_task(asyncio.to_thread(pipeline.run))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Cancelling to_thread cannot stop the underlying thread. Repeated
+            # cancellations must not make a running pipeline available for reuse.
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not task.cancelled():
+                task.exception()  # Retrieve worker errors before propagating cancellation.
+            raise
+
+    @staticmethod
+    async def _close_stream(stream) -> None:
+        aclose = getattr(stream, "aclose", None)
+        if not callable(aclose):
+            return
+        close_task = asyncio.ensure_future(aclose())
+        try:
+            await asyncio.shield(close_task)
+        except asyncio.CancelledError:
+            # A repeated disconnect must not return the pipeline while its
+            # retained generator is still closing.
+            while not close_task.done():
+                try:
+                    await asyncio.shield(close_task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not close_task.cancelled():
+                close_task.exception()
+            raise
+
+    async def _stream_with_cleanup(self, stream):
+        """Isolate a pending next call so repeated cancellation cannot interrupt cleanup."""
+        next_task = None
+        try:
+            while True:
+                next_task = asyncio.ensure_future(anext(stream))
+                try:
+                    item = await asyncio.shield(next_task)
+                except StopAsyncIteration:
+                    next_task = None
+                    return
+                next_task = None
+                yield item
+        finally:
+            try:
+                if next_task is not None:
+                    if not next_task.done():
+                        next_task.cancel()
+                    interrupted = False
+                    while not next_task.done():
+                        try:
+                            await asyncio.shield(next_task)
+                        except asyncio.CancelledError:
+                            if not next_task.done():
+                                interrupted = True
+                        except Exception:
+                            break
+                    if not next_task.cancelled():
+                        next_task.exception()
+                    if interrupted:
+                        raise asyncio.CancelledError
+            finally:
+                await self._close_stream(stream)
+
     async def schedule_stream_flow(self, flow_name: str, *args, **kwargs):
         """流式调度入口（HTTP async 路径）。
 
         P1-T3：基于 P1-T0 spike 结论（pycgraph 3.2.4 上 ``GPipeline.asyncRun()`` 返回
         ``StdFutureCStatus``，**不是** Python awaitable，``wait()`` / ``get()`` 也是
         阻塞调用，详见 ``spec/async_streaming_api/pycgraph_async_spike.md``），采用
-        **方案 b**：``await asyncio.to_thread(pipeline.run)`` 把同步 ``run()`` 推到
+        **方案 b**：``await self._run_pipeline(pipeline)`` 把同步 ``run()`` 推到
         线程池，保证事件循环不被独占。同步路径 :meth:`schedule_flow` 仍走同步
         ``pipeline.run()``，由 Gradio 等同步入口使用，互不影响。
 
@@ -219,13 +296,15 @@ class Scheduler:
                     error_msg = f"Error in flow init: {status.getInfo()}"
                     log.error(error_msg)
                     raise RuntimeError(error_msg)
-                status = await asyncio.to_thread(pipeline.run)
+                status = await self._run_pipeline(pipeline)
                 if status.isErr():
                     error_msg = f"Error in flow execution: {status.getInfo()}"
                     log.error(error_msg)
                     raise RuntimeError(error_msg)
-                async for res in flow.post_deal_stream(pipeline):
-                    yield res
+                stream = flow.post_deal_stream(pipeline)
+                async with aclosing(self._stream_with_cleanup(stream)) as protected_stream:
+                    async for res in protected_stream:
+                        yield res
             finally:
                 # 无论成功 / 异常 / asyncio.CancelledError，都把 pipeline 归还到
                 # GPipelineManager，否则首次请求被取消时新建的 pipeline 永久泄漏。
@@ -236,11 +315,13 @@ class Scheduler:
             prepared_input: WkFlowInput = pipeline.getGParamWithNoEmpty("wkflow_input")
             prepared_input.stream = True
             flow.prepare(prepared_input, *args, **kwargs)
-            status = await asyncio.to_thread(pipeline.run)
+            status = await self._run_pipeline(pipeline)
             if status.isErr():
                 raise RuntimeError(f"Error in flow execution {status.getInfo()}")
-            async for res in flow.post_deal_stream(pipeline):
-                yield res
+            stream = flow.post_deal_stream(pipeline)
+            async with aclosing(self._stream_with_cleanup(stream)) as protected_stream:
+                async for res in protected_stream:
+                    yield res
         finally:
             manager.release(pipeline)
 

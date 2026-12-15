@@ -1,8 +1,11 @@
 # User-specific files
-**/logs/*.log*
+**/logs/
 *.faiss
 *.pkl
 out/production/
+
+# Local AI workflow plans, task lists and execution logs
+/.workflow/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -37,6 +40,9 @@ MANIFEST
 #  before PyInstaller builds the exe, so as to inject date/other infos into it.
 *.manifest
 *.spec
+# Exception: allow .spec/ directory to be tracked
+!.spec/
+!.spec/**
 
 # Installer logs
 pip-log.txt
@@ -212,3 +218,15 @@ cython_debug/
 *.out
 *.zip
 *.tar.gz
+
+# Ontogeny runtime state
+.ontogeny-*/
+admin-bootstrap-password
+/ontogeny/.docs/
+.ruff_cache/
+node_modules/
+/ontogeny/web/dist/
+/ontogeny/web/.e2e-port
+/ontogeny/**/*.db
+/ontogeny/**/*.pid
+.DS_Store

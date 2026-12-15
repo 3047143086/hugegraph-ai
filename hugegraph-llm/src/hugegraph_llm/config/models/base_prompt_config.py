@@ -16,17 +16,48 @@
 # under the License.
 
 import os
-import sys
 from pathlib import Path
 
 import yaml
 
-from hugegraph_llm.utils.anchor import get_project_root
 from hugegraph_llm.utils.log import log
 
 dir_name = os.path.dirname
 F_NAME = "config_prompt.yaml"
-yaml_file_path = os.path.join(os.getcwd(), "src/hugegraph_llm/resources/demo", F_NAME)
+PROMPT_CONFIG_PATH_ENV_VAR = "HUGEGRAPH_LLM_PROMPT_CONFIG_PATH"
+
+
+def _source_prompt_yaml_path() -> Path | None:
+    package_root = Path(__file__).resolve().parents[2]
+    if package_root.parent.name != "src":
+        return None
+    project_root = package_root.parent.parent
+    if (project_root / "pyproject.toml").exists():
+        return package_root / "resources" / "demo" / F_NAME
+    return None
+
+
+def _user_prompt_yaml_path() -> Path:
+    config_home = Path(os.getenv("XDG_CONFIG_HOME", Path.home() / ".config")).expanduser()
+    return config_home / "hugegraph-llm" / F_NAME
+
+
+def resolve_prompt_yaml_path() -> str:
+    explicit_prompt_path = os.getenv(PROMPT_CONFIG_PATH_ENV_VAR)
+    if explicit_prompt_path:
+        return str(Path(explicit_prompt_path).expanduser())
+
+    if resources := os.getenv("HUGEGRAPH_LLM_RESOURCE_PATH"):
+        return str(Path(resources).expanduser() / "demo" / F_NAME)
+
+    source_prompt_path = _source_prompt_yaml_path()
+    if source_prompt_path is not None:
+        return str(source_prompt_path)
+
+    return str(_user_prompt_yaml_path())
+
+
+yaml_file_path = resolve_prompt_yaml_path()
 
 
 class LiteralStr(str):
@@ -43,6 +74,8 @@ yaml.add_representer(LiteralStr, literal_str_representer)
 class BasePromptConfig:
     graph_schema: str = ""
     extract_graph_prompt: str = ""
+    review_graph_prompt: str = ""
+    repair_graph_prompt: str = ""
     default_question: str = ""
     custom_rerank_info: str = ""
     answer_prompt: str = ""
@@ -50,29 +83,28 @@ class BasePromptConfig:
     text2gql_graph_schema: str = ""
     gremlin_generate_prompt: str = ""
     doc_input_text: str = ""
+    graph_extract_split_type: str = "document"
+    schema_generator_query_examples: str = ""
+    schema_generator_few_shot_examples: str = ""
     _language_generated: str = ""
     generate_extract_prompt_template: str = ""
 
     def ensure_yaml_file_exists(self):
-        current_dir = Path.cwd().resolve()
-        project_root = get_project_root()
-        if current_dir == project_root:
-            log.info("Current working directory is the project root, proceeding to run the app.")
-        else:
-            error_msg = (
-                f"Current working directory is not the project root. "
-                f"Please run this script from the project root directory: {project_root}\n"
-                f"Current directory: {current_dir}"
-            )
-            log.error(error_msg)
-            sys.exit(1)
         if os.path.exists(yaml_file_path):
-            log.info("Loading prompt file '%s' successfully.", F_NAME)
             with open(yaml_file_path, "r", encoding="utf-8") as file:
                 data = yaml.safe_load(file)
-                # Load existing values from the YAML file into the class attributes
-                for key, value in data.items():
-                    setattr(self, key, value)
+
+            if data is None:
+                # Remove saved overrides from the instance to expose class defaults.
+                for key in self._prompt_yaml_values():
+                    vars(self).pop(key, None)
+                self._set_language_defaults()
+                log.info("Prompt file %s is empty; using built-in defaults without writing", yaml_file_path)
+                return
+
+            for key, value in data.items():
+                setattr(self, key, value)
+            log.info("Loading prompt file '%s' successfully.", F_NAME)
 
             # Check if the language in the .env file matches the language in the YAML file
             env_lang = (
@@ -103,39 +135,40 @@ class BasePromptConfig:
                     self.keywords_extract_prompt = self.keywords_extract_prompt_EN
                     self.doc_input_text = self.doc_input_text_EN
         else:
-            self.generate_yaml_file()
-            log.info("Prompt file '%s' doesn't exist, create it.", yaml_file_path)
+            self._set_language_defaults()
+            log.info("Prompt file %s is absent; using built-in defaults without writing", yaml_file_path)
+
+    def _prompt_yaml_values(self) -> dict[str, str]:
+        return {
+            "graph_schema": self.graph_schema,
+            "text2gql_graph_schema": self.text2gql_graph_schema,
+            "extract_graph_prompt": self.extract_graph_prompt,
+            "review_graph_prompt": self.review_graph_prompt,
+            "repair_graph_prompt": self.repair_graph_prompt,
+            "default_question": self.default_question,
+            "custom_rerank_info": self.custom_rerank_info,
+            "answer_prompt": self.answer_prompt,
+            "keywords_extract_prompt": self.keywords_extract_prompt,
+            "gremlin_generate_prompt": self.gremlin_generate_prompt,
+            "doc_input_text": self.doc_input_text,
+            "graph_extract_split_type": self.graph_extract_split_type,
+            "schema_generator_query_examples": self.schema_generator_query_examples,
+            "schema_generator_few_shot_examples": self.schema_generator_few_shot_examples,
+            "_language_generated": self._language_generated,
+            "generate_extract_prompt_template": self.generate_extract_prompt_template,
+        }
 
     def save_to_yaml(self):
-        def to_literal(val):
-            return LiteralStr(val) if isinstance(val, str) else val
-
-        data = {
-            "graph_schema": to_literal(self.graph_schema),
-            "text2gql_graph_schema": to_literal(self.text2gql_graph_schema),
-            "extract_graph_prompt": to_literal(self.extract_graph_prompt),
-            "default_question": to_literal(self.default_question),
-            "custom_rerank_info": to_literal(self.custom_rerank_info),
-            "answer_prompt": to_literal(self.answer_prompt),
-            "keywords_extract_prompt": to_literal(self.keywords_extract_prompt),
-            "gremlin_generate_prompt": to_literal(self.gremlin_generate_prompt),
-            "doc_input_text": to_literal(self.doc_input_text),
-            "_language_generated": str(self.llm_settings.language).lower().strip(),
-            "generate_extract_prompt_template": to_literal(self.generate_extract_prompt_template),
+        data: dict[str, str] = {
+            key: LiteralStr(value) if isinstance(value, str) else value
+            for key, value in self._prompt_yaml_values().items()
         }
+        data["_language_generated"] = str(self.llm_settings.language).lower().strip()
+        Path(yaml_file_path).parent.mkdir(parents=True, exist_ok=True)
         with open(yaml_file_path, "w", encoding="utf-8") as file:
             yaml.dump(data, file, allow_unicode=True, sort_keys=False, default_flow_style=False)
 
-    def generate_yaml_file(self):
-        if os.path.exists(yaml_file_path):
-            log.info(
-                "%s already exists, do you want to override with the default configuration? (y/n)",
-                yaml_file_path,
-            )
-            update = input()
-            if update.lower() != "y":
-                return
-
+    def _set_language_defaults(self):
         if self.llm_settings.language.lower() == "cn":
             self.answer_prompt = self.answer_prompt_CN
             self.extract_graph_prompt = self.extract_graph_prompt_CN
@@ -148,6 +181,18 @@ class BasePromptConfig:
             self.gremlin_generate_prompt = self.gremlin_generate_prompt_EN
             self.keywords_extract_prompt = self.keywords_extract_prompt_EN
             self.doc_input_text = self.doc_input_text_EN
+
+    def generate_yaml_file(self):
+        if os.path.exists(yaml_file_path):
+            log.info(
+                "%s already exists, do you want to override with the default configuration? (y/n)",
+                yaml_file_path,
+            )
+            update = input()
+            if update.lower() != "y":
+                return
+
+        self._set_language_defaults()
         self.save_to_yaml()
         log.info("Prompt file '%s' has been generated with default values.", yaml_file_path)
 

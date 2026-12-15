@@ -1,63 +1,129 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
 name: HG-Python-Client CI
 
 on:
-  push:
-    branches:
-      - 'main'
-      - 'release-*'
-  pull_request:
+  workflow_call:
+    inputs:
+      python-versions:
+        type: string
+        required: true
+      integration-python:
+        type: string
+        required: true
+      uv-version:
+        type: string
+        required: true
+      server-image:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+
+permissions:
+  contents: read
 
 jobs:
-  build:
+  tests:
+    name: client / Python ${{ matrix.python-version }} / ${{ matrix.server-profile }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
-
+        python-version: ${{ fromJSON(inputs.python-versions) }}
+        server-profile: [latest]
+        include:
+          - python-version: ${{ inputs.integration-python }}
+            server-profile: compatibility
     services:
       hugegraph:
-        image: hugegraph/hugegraph:1.7.0
+        image: ${{ matrix.python-version == inputs.integration-python && (matrix.server-profile == 'compatibility' && 'hugegraph/hugegraph:1.7.0' || inputs.server-image) || '' }}
         env:
           PASSWORD: admin
-        options: --health-cmd="curl -f http://localhost:8080/versions || exit 1" --health-interval=10s --health-timeout=5s --health-retries=5
+        options: >-
+          --health-cmd="curl -f http://localhost:8080/versions || exit 1"
+          --health-interval=10s --health-timeout=5s --health-retries=12 --health-start-period=90s
         ports:
           - 8080:8080
-
+    env:
+      HUGEGRAPH_URL: http://127.0.0.1:8080
+      HUGEGRAPH_GRAPH: hugegraph
+      HUGEGRAPH_USER: admin
+      HUGEGRAPH_PASSWORD: admin
+      HUGEGRAPH_REQUIRED: 'true'
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+        id: python-env
         with:
           python-version: ${{ matrix.python-version }}
-
-      - name: Install uv
+          uv-version: ${{ inputs.uv-version }}
+          component: client
+      - name: Install client and test dependencies
+        run: uv sync --extra python-client --extra dev
+      - name: Verify source archive build and installation
+        if: matrix.python-version == inputs.integration-python
         run: |
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-
-      - name: Cache dependencies
-        id: cache-deps
-        uses: actions/cache@v4
+          archive_dir=$(mktemp -d)
+          trap 'rm -rf "$archive_dir"' EXIT
+          git archive HEAD | tar -x -C "$archive_dir"
+          test ! -e "$archive_dir/hugegraph-ml"
+          test ! -e "$archive_dir/docker"
+          uv build --all-packages "$archive_dir" --out-dir "$archive_dir/dist"
+          uv sync --project "$archive_dir" --all-packages
+          uv pip check --python "$archive_dir/.venv/bin/python"
+      - name: Type check client (advisory while existing diagnostics are resolved)
+        if: matrix.python-version == inputs.integration-python
+        continue-on-error: true
+        run: uv run --no-sync ty check hugegraph-python-client/src/pyhugegraph
+      - name: Check REST contract synchronization
+        run: python3 scripts/client_api.py --check
+      - name: Run unit and contract tests
+        run: >-
+          uv run --no-sync pytest hugegraph-python-client/src/tests -m "unit or contract"
+          --cov=pyhugegraph --cov-fail-under=45 --cov-report=term
+          --cov-report=xml:client-unit-contract.xml -v --tb=short --durations=20
+      - name: Verify HugeGraph image and version
+        if: matrix.python-version == inputs.integration-python
+        env:
+          EXPECTED_SERVER_VERSION: ${{ matrix.server-profile == 'compatibility' && '1.7.0' || inputs.version }}
+          HUGEGRAPH_CONTAINER_ID: ${{ job.services.hugegraph.id }}
+        run: bash scripts/check_hugegraph.sh "$EXPECTED_SERVER_VERSION" "$HUGEGRAPH_CONTAINER_ID"
+      - name: Run HugeGraph integration tests
+        if: matrix.python-version == inputs.integration-python
+        run: uv run --no-sync pytest hugegraph-python-client/src/tests -m "integration and hugegraph" -v --tb=short
+      - uses: actions/upload-artifact@v7
         with:
-          path: |
-            ~/.cache/uv
-          key: ${{ runner.os }}-uv-${{ matrix.python-version }}-${{ hashFiles('**/pyproject.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-uv-${{ matrix.python-version }}-
-
-      - name: Install dependencies with uv sync
+          name: client-unit-contract-coverage-${{ matrix.python-version }}-${{ matrix.server-profile }}
+          path: client-unit-contract.xml
+          retention-days: 7
+          if-no-files-found: error
+      - name: Dump HugeGraph diagnostics
+        if: failure() && matrix.python-version == inputs.integration-python
         run: |
-          uv sync --extra python-client --extra dev
-
-      - name: Test example
-        run: |
-          ls -al
-          export PYTHONPATH=$(pwd)/hugegraph-python-client/src && echo ${PYTHONPATH}
-          uv run python hugegraph-python-client/src/pyhugegraph/example/hugegraph_example.py
-
-      - name: Test with pytest
-        run: |
-          uv run pytest
-        working-directory: hugegraph-python-client
+          docker ps -a
+          docker logs "${{ job.services.hugegraph.id }}"
+      - name: Prune uv cache before upload
+        if: always() && steps.python-env.outcome == 'success'
+        run: uv cache prune --ci

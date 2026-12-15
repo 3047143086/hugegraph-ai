@@ -19,7 +19,11 @@ import asyncio
 import json
 import os
 import shutil
+import stat
 from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 
 import httpx
 from pyhugegraph.client import PyHugeClient
@@ -34,65 +38,101 @@ MAX_EDGES = 200000
 BACKUP_DIR = str(os.path.join(resource_path, "backup-graph-data-4020", huge_settings.graph_name))
 
 
-def run_gremlin_query(query, fmt=True):
-    """Sync entry — used by Gradio buttons, admin API, and pycgraph nodes
-    (already on a worker thread via `await asyncio.to_thread(pipeline.run)`).
-    PyHugeClient is sync, so we just call it directly here."""
-    res = get_hg_client().gremlin().exec(query)
+def run_gremlin_query(query, fmt=True, connection=None):
+    """Execute synchronously; callers on the event loop should use the async wrapper."""
+    res = get_hg_client(connection=connection).gremlin().exec(query)
     return json.dumps(res, indent=4, ensure_ascii=False) if fmt else res
 
 
-async def arun_gremlin_query(query, fmt=True):
-    """Async entry — for HTTP routes that want to call Gremlin without going
-    through the pipeline. Pushes the sync PyHugeClient call to a worker thread
-    so the event loop is not blocked."""
-    return await asyncio.to_thread(run_gremlin_query, query, fmt)
+async def arun_gremlin_query(query, fmt=True, connection=None):
+    """Run the synchronous client on a worker without blocking the event loop."""
+    return await asyncio.to_thread(run_gremlin_query, query, fmt, connection)
 
 
-def get_hg_client():
+def get_hg_client(connection=None):
+    if connection is None:
+        connection = {
+            "url": huge_settings.graph_url,
+            "graph": huge_settings.graph_name,
+            "user": huge_settings.graph_user,
+            "pwd": huge_settings.graph_pwd,
+            "graphspace": huge_settings.graph_space,
+        }
+    configured = _normalize_graph_url(huge_settings.graph_url)
+    requested = _normalize_graph_url(connection["url"])
+    if requested != configured:
+        raise ValueError("Request graph URL must match the configured HugeGraph URL")
     return PyHugeClient(
-        url=huge_settings.graph_url,
-        graph=huge_settings.graph_name,
-        user=huge_settings.graph_user,
-        pwd=huge_settings.graph_pwd,
-        graphspace=huge_settings.graph_space,
+        url=requested,
+        graph=connection["graph"],
+        user=connection["user"],
+        pwd=connection["pwd"],
+        graphspace=connection["graphspace"],
     )
+
+
+def _normalize_graph_url(url):
+    raw_url = str(url).strip()
+    if "://" not in raw_url:
+        raw_url = f"http://{raw_url}"
+    try:
+        parsed = urlsplit(raw_url)
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("not an absolute HTTP(S) URL")
+        hostname = (parsed.hostname or "").lower()
+        if not hostname:
+            raise ValueError("missing hostname")
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Graph URL must be a valid HTTP(S) URL") from exc
+    default_port = 80 if parsed.scheme.lower() == "http" else 443
+    authority = f"[{hostname}]" if ":" in hostname else hostname
+    if port is not None and port != default_port:
+        authority += f":{port}"
+    return f"{parsed.scheme.lower()}://{authority}{parsed.path.rstrip('/')}"
 
 
 def init_hg_test_data():
     client = get_hg_client()
     client.graphs().clear_graph_all_data()
     schema = client.schema()
-    schema.propertyKey("name").asText().ifNotExist().create()
-    schema.propertyKey("birthDate").asText().ifNotExist().create()
-    schema.vertexLabel("Person").properties("name", "birthDate").useCustomizeStringId().ifNotExist().create()
-    schema.vertexLabel("Movie").properties("name").useCustomizeStringId().ifNotExist().create()
-    schema.edgeLabel("ActedIn").sourceLabel("Person").targetLabel("Movie").ifNotExist().create()
+    schema.property_key("name").as_text().if_not_exist().create()
+    schema.property_key("birthDate").as_text().if_not_exist().create()
+    schema.vertex_label("Person").properties("name", "birthDate").use_customize_string_id().if_not_exist().create()
+    schema.vertex_label("Movie").properties("name").use_customize_string_id().if_not_exist().create()
+    schema.edge_label("ActedIn").source_label("Person").target_label("Movie").if_not_exist().create()
 
-    schema.indexLabel("PersonByName").onV("Person").by("name").secondary().ifNotExist().create()
-    schema.indexLabel("MovieByName").onV("Movie").by("name").secondary().ifNotExist().create()
+    schema.index_label("PersonByName").on_v("Person").by("name").secondary().if_not_exist().create()
+    schema.index_label("MovieByName").on_v("Movie").by("name").secondary().if_not_exist().create()
 
     graph = client.graph()
-    graph.addVertex("Person", {"name": "Al Pacino", "birthDate": "1940-04-25"}, id="Al Pacino")
-    graph.addVertex(
+    graph.add_vertex("Person", {"name": "Al Pacino", "birthDate": "1940-04-25"}, id="Al Pacino")
+    graph.add_vertex(
         "Person",
         {"name": "Robert De Niro", "birthDate": "1943-08-17"},
         id="Robert De Niro",
     )
-    graph.addVertex("Movie", {"name": "The Godfather"}, id="The Godfather")
-    graph.addVertex("Movie", {"name": "The Godfather Part II"}, id="The Godfather Part II")
-    graph.addVertex(
+    graph.add_vertex("Movie", {"name": "The Godfather"}, id="The Godfather")
+    graph.add_vertex("Movie", {"name": "The Godfather Part II"}, id="The Godfather Part II")
+    graph.add_vertex(
         "Movie",
         {"name": "The Godfather Coda The Death of Michael Corleone"},
         id="The Godfather Coda The Death of Michael Corleone",
     )
 
-    graph.addEdge("ActedIn", "Al Pacino", "The Godfather", {})
-    graph.addEdge("ActedIn", "Al Pacino", "The Godfather Part II", {})
-    graph.addEdge("ActedIn", "Al Pacino", "The Godfather Coda The Death of Michael Corleone", {})
-    graph.addEdge("ActedIn", "Robert De Niro", "The Godfather Part II", {})
-    schema.getSchema()
-    graph.close()
+    graph.add_edge("ActedIn", "Al Pacino", "The Godfather", {})
+    graph.add_edge("ActedIn", "Al Pacino", "The Godfather Part II", {})
+    graph.add_edge("ActedIn", "Al Pacino", "The Godfather Coda The Death of Michael Corleone", {})
+    graph.add_edge("ActedIn", "Robert De Niro", "The Godfather Part II", {})
+    schema.get_schema()
+    client.close()
     return {
         "vertex": ["Person", "Movie"],
         "edge": ["ActedIn"],
@@ -120,14 +160,15 @@ def backup_data():
         backup_subdir = os.path.join(BACKUP_DIR, f"{date_str}")
         create_dir_safely(backup_subdir)
 
+        schema = client.schema().get_schema()
         files = {
             "vertices.json": f"g.V().limit({MAX_VERTICES})"
             f".aggregate('vertices').count().as('count').select('count','vertices')",
             "edges.json": f"g.E().limit({MAX_EDGES}).aggregate('edges').count().as('count').select('count','edges')",
-            "schema.json": client.schema().getSchema(_format="groovy"),
+            "schema.json": schema,
         }
 
-        vertexlabels = client.schema().getSchema()["vertexlabels"]
+        vertexlabels = schema["vertexlabels"]
         all_pk_flag = all(data.get("id_strategy") == "PRIMARY_KEY" for data in vertexlabels)
 
         for filename, query in files.items():
@@ -143,27 +184,35 @@ def backup_data():
 
 
 def write_backup_file(client, backup_subdir, filename, query, all_pk_flag):
-    with open(os.path.join(backup_subdir, filename), "w", encoding="utf-8") as f:
-        if filename == "edges.json":
-            data = client.gremlin().exec(query)["data"][0]["edges"]
+    if filename == "edges.json":
+        data = client.gremlin().exec(query)["data"][0]["edges"]
+    elif filename == "vertices.json":
+        vertices = client.gremlin().exec(query)["data"][0]["vertices"]
+        data = (
+            [{key: value for key, value in vertex.items() if key != "id"} for vertex in vertices]
+            if all_pk_flag
+            else vertices
+        )
+    elif filename == "schema.json":
+        data = query
+    else:
+        raise ValueError(f"Unsupported backup file: {filename}")
+
+    target = Path(backup_subdir) / filename
+    target_mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+    with TemporaryDirectory(dir=backup_subdir, prefix=f".{filename}.") as directory:
+        temporary = Path(directory) / filename
+        # Exclusive creation lets the kernel apply umask without changing it.
+        with open(temporary, "x", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
-        elif filename == "vertices.json":
-            data_full = client.gremlin().exec(query)["data"][0]["vertices"]
-            data = (
-                [{key: value for key, value in vertex.items() if key != "id"} for vertex in data_full]
-                if all_pk_flag
-                else data_full
-            )
-            json.dump(data, f, ensure_ascii=False)
-        elif filename == "schema.json":
-            data_full = query
-            if isinstance(data_full, dict) and "schema" in data_full:
-                groovy_filename = filename.replace(".json", ".groovy")
-                with open(os.path.join(backup_subdir, groovy_filename), "w", encoding="utf-8") as groovy_file:
-                    groovy_file.write(str(data_full["schema"]))
-            else:
-                data = data_full
-                json.dump(data, f, ensure_ascii=False)
+        if target_mode is not None:
+            temporary.chmod(target_mode)
+        os.replace(temporary, target)
+
+    if filename == "schema.json":
+        stale_schema = Path(backup_subdir) / "schema.groovy"
+        if stale_schema.is_file():
+            stale_schema.unlink()
 
 
 def manage_backup_retention():

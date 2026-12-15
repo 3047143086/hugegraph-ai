@@ -15,132 +15,16 @@
 # specific language governing permissions and limitations
 # under the License.
 
-
-import json
-from typing import Any, AsyncGenerator, Callable, Dict, Generator, List, Optional
-
-import ollama
-from tenacity import retry, stop_after_attempt, wait_fixed
+import ollama as ollama
+from hugegraph_llm_sdk.providers.ollama import OllamaClient as CoreOllamaClient
 
 from hugegraph_llm.models.llms.base import BaseLLM
-from hugegraph_llm.utils.log import log
 
 
-class OllamaClient(BaseLLM):
-    """LLM wrapper should take in a prompt and return a string."""
+class OllamaClient(CoreOllamaClient, BaseLLM):
+    """Application compatibility wrapper preserving the legacy truncation policy."""
 
-    def __init__(self, model: str, host: str = "127.0.0.1", port: int = 11434, **kwargs):
-        self.model = model
-        self.client = ollama.Client(host=f"http://{host}:{port}", **kwargs)
-        self.async_client = ollama.AsyncClient(host=f"http://{host}:{port}", **kwargs)
-
-    @retry(stop=stop_after_attempt(3), wait=wait_fixed(1), reraise=True)
-    def generate(
-        self,
-        messages: Optional[List[Dict[str, Any]]] = None,
-        prompt: Optional[str] = None,
-    ) -> str:
-        """Comment"""
-        if messages is None:
-            assert prompt is not None, "Messages or prompt must be provided."
-            messages = [{"role": "user", "content": prompt}]
-        try:
-            response = self.client.chat(
-                model=self.model,
-                messages=messages,
-            )
-            usage = {
-                "prompt_tokens": response["prompt_eval_count"],
-                "completion_tokens": response["eval_count"],
-                "total_tokens": response["prompt_eval_count"] + response["eval_count"],
-            }
-            log.info("Token usage: %s", json.dumps(usage))
-            return response["message"]["content"]
-        except Exception as e:
-            print(f"Retrying LLM call {e}")
-            raise e
-
-    @retry(stop=stop_after_attempt(3), wait=wait_fixed(1), reraise=True)
-    async def agenerate(
-        self,
-        messages: Optional[List[Dict[str, Any]]] = None,
-        prompt: Optional[str] = None,
-    ) -> str:
-        """Comment"""
-        if messages is None:
-            assert prompt is not None, "Messages or prompt must be provided."
-            messages = [{"role": "user", "content": prompt}]
-        try:
-            response = await self.async_client.chat(
-                model=self.model,
-                messages=messages,
-            )
-            usage = {
-                "prompt_tokens": response["prompt_eval_count"],
-                "completion_tokens": response["eval_count"],
-                "total_tokens": response["prompt_eval_count"] + response["eval_count"],
-            }
-            log.info("Token usage: %s", json.dumps(usage))
-            return response["message"]["content"]
-        except Exception as e:
-            print(f"Retrying LLM call {e}")
-            raise e
-
-    def generate_streaming(
-        self,
-        messages: Optional[List[Dict[str, Any]]] = None,
-        prompt: Optional[str] = None,
-        on_token_callback: Optional[Callable] = None,
-    ) -> Generator[str, None, None]:
-        """Comment"""
-        if messages is None:
-            assert prompt is not None, "Messages or prompt must be provided."
-            messages = [{"role": "user", "content": prompt}]
-
-        for chunk in self.client.chat(model=self.model, messages=messages, stream=True):
-            if not chunk["message"]:
-                log.debug("Received empty chunk['message'] in streaming chunk: %s", chunk)
-                continue
-            token = chunk["message"]["content"]
-            if on_token_callback:
-                on_token_callback(token)
-            yield token
-
-    async def agenerate_streaming(
-        self,
-        messages: Optional[List[Dict[str, Any]]] = None,
-        prompt: Optional[str] = None,
-        on_token_callback: Optional[Callable] = None,
-    ) -> AsyncGenerator[str, None]:
-        """Comment"""
-        if messages is None:
-            assert prompt is not None, "Messages or prompt must be provided."
-            messages = [{"role": "user", "content": prompt}]
-
-        try:
-            async_generator = await self.async_client.chat(model=self.model, messages=messages, stream=True)
-            async for chunk in async_generator:
-                token = chunk.get("message", {}).get("content", "")
-                if on_token_callback:
-                    on_token_callback(token)
-                yield token
-        except Exception as e:
-            print(f"Retrying LLM call {e}")
-            raise e
-
-    def num_tokens_from_string(
-        self,
-        string: str,
-    ) -> int:
-        """Given a string returns the number of tokens the given string consists of"""
-        return len(string)
-
-    def max_allowed_token_length(
-        self,
-    ) -> int:
-        """Returns the maximum number of tokens the LLM can handle"""
-        return 4096
-
-    def get_llm_type(self) -> str:
-        """Returns the type of the LLM"""
-        return "ollama/local"
+    def __init__(
+        self, model: str, host: str = "127.0.0.1", port: int = 11434, *, raise_on_truncation: bool = False, **kwargs
+    ):
+        super().__init__(model=model, host=host, port=port, raise_on_truncation=raise_on_truncation, **kwargs)

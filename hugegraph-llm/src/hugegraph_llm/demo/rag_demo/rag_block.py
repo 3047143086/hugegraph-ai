@@ -18,6 +18,8 @@
 # pylint: disable=E1101
 
 import os
+from contextlib import aclosing
+from tempfile import TemporaryDirectory
 from typing import AsyncGenerator, Literal, Optional, Tuple
 
 import gradio as gr
@@ -25,7 +27,7 @@ import pandas as pd
 from gradio.utils import NamedString
 
 from hugegraph_llm.api.chat_completion_adapter import accumulate
-from hugegraph_llm.config import llm_settings, prompt, resource_path
+from hugegraph_llm.config import llm_settings, prompt, resource_file, resource_path
 from hugegraph_llm.flows import FlowName
 from hugegraph_llm.flows.scheduler import SchedulerSingleton
 from hugegraph_llm.utils.decorators import with_task_id
@@ -55,16 +57,9 @@ def rag_answer(
     Generate an answer using the RAG (Retrieval-Augmented Generation) pipeline.
     Fetch the Scheduler to deal with the request
     """
-    graph_search, gremlin_prompt, vector_search = update_ui_configs(
-        answer_prompt,
-        custom_related_information,
-        graph_only_answer,
-        graph_vector_answer,
-        gremlin_prompt,
-        keywords_extract_prompt,
-        text,
-        vector_only_answer,
-    )
+    gremlin_prompt = gremlin_prompt or prompt.gremlin_generate_prompt
+    vector_search = vector_only_answer or graph_vector_answer
+    graph_search = graph_only_answer or graph_vector_answer
     if raw_answer is False and not vector_search and not graph_search:
         gr.Warning("Please select at least one generate mode.")
         return "", "", "", ""
@@ -121,36 +116,6 @@ def rag_answer(
         raise gr.Error(f"An unexpected error occurred: {str(e)}")
 
 
-def update_ui_configs(
-    answer_prompt,
-    custom_related_information,
-    graph_only_answer,
-    graph_vector_answer,
-    gremlin_prompt,
-    keywords_extract_prompt,
-    text,
-    vector_only_answer,
-):
-    gremlin_prompt = gremlin_prompt or prompt.gremlin_generate_prompt
-    should_update_prompt = (
-        prompt.default_question != text
-        or prompt.answer_prompt != answer_prompt
-        or prompt.keywords_extract_prompt != keywords_extract_prompt
-        or prompt.gremlin_generate_prompt != gremlin_prompt
-        or prompt.custom_rerank_info != custom_related_information
-    )
-    if should_update_prompt:
-        prompt.custom_rerank_info = custom_related_information
-        prompt.default_question = text
-        prompt.answer_prompt = answer_prompt
-        prompt.keywords_extract_prompt = keywords_extract_prompt
-        prompt.gremlin_generate_prompt = gremlin_prompt
-        prompt.update_yaml_file()
-    vector_search = vector_only_answer or graph_vector_answer
-    graph_search = graph_only_answer or graph_vector_answer
-    return graph_search, gremlin_prompt, vector_search
-
-
 async def rag_answer_streaming(
     text: str,
     raw_answer: bool,
@@ -178,16 +143,9 @@ async def rag_answer_streaming(
     ``topk_per_keyword`` 四个检索调参必须与 HTTP ``/rag`` / ``/rag/stream`` 保持对等
     透传（Gradio UI 不暴露这些控件，使用默认值；但程序化调用可指定非默认值）。
     """
-    graph_search, gremlin_prompt, vector_search = update_ui_configs(
-        answer_prompt,
-        custom_related_information,
-        graph_only_answer,
-        graph_vector_answer,
-        gremlin_prompt,
-        keywords_extract_prompt,
-        text,
-        vector_only_answer,
-    )
+    gremlin_prompt = gremlin_prompt or prompt.gremlin_generate_prompt
+    vector_search = vector_only_answer or graph_vector_answer
+    graph_search = graph_only_answer or graph_vector_answer
     if raw_answer is False and not vector_search and not graph_search:
         gr.Warning("Please select at least one generate mode.")
         yield "", "", "", ""
@@ -235,22 +193,23 @@ async def rag_answer_streaming(
         # Gradio 仍依赖"反复 yield 整个累计 context"的旧形态，因此在外层套
         # accumulate(...) wrapper 维持快照语义，禁止反向修改 operator。
         warned_events: set = set()
-        async for snapshot in accumulate(delta_stream):
-            # 把上游通过 ``__events__`` 透出的 warning（例如 reranker 降级）
-            # 用 ``gr.Warning`` 投递给前端，与同步 /rag 路径保持行为一致。
-            for event in snapshot.get("__events__", []) or []:
-                if not isinstance(event, dict):
-                    continue
-                key = (event.get("warning"), event.get("switch_to_bleu"))
-                if "warning" in event and key not in warned_events:
-                    warned_events.add(key)
-                    gr.Warning(str(event["warning"]))
-            yield (
-                snapshot.get("raw_answer", ""),
-                snapshot.get("vector_only_answer", ""),
-                snapshot.get("graph_only_answer", ""),
-                snapshot.get("graph_vector_answer", ""),
-            )
+        async with aclosing(accumulate(delta_stream)) as snapshots:
+            async for snapshot in snapshots:
+                # 把上游通过 ``__events__`` 透出的 warning（例如 reranker 降级）
+                # 用 ``gr.Warning`` 投递给前端，与同步 /rag 路径保持行为一致。
+                for event in snapshot.get("__events__", []) or []:
+                    if not isinstance(event, dict):
+                        continue
+                    key = (event.get("warning"), event.get("switch_to_bleu"))
+                    if "warning" in event and key not in warned_events:
+                        warned_events.add(key)
+                        gr.Warning(str(event["warning"]))
+                yield (
+                    snapshot.get("raw_answer", ""),
+                    snapshot.get("vector_only_answer", ""),
+                    snapshot.get("graph_only_answer", ""),
+                    snapshot.get("graph_vector_answer", ""),
+                )
     except ValueError as e:
         log.critical(e)
         raise gr.Error(str(e))
@@ -269,45 +228,49 @@ def create_rag_block():
             inp = gr.Textbox(
                 value=prompt.default_question,
                 label="Question",
-                show_copy_button=True,
+                buttons=["copy"],
                 lines=3,
             )
 
-            # TODO: Only support inline formula now. Should support block formula
+            # Match the longer delimiter first so $$ is not treated as an empty inline expression.
+            answer_math_delimiters = [
+                {"left": "$$", "right": "$$", "display": True},
+                {"left": "$", "right": "$", "display": False},
+            ]
             gr.Markdown("Basic LLM Answer", elem_classes="output-box-label")
             raw_out = gr.Markdown(
                 elem_classes="output-box",
-                show_copy_button=True,
-                latex_delimiters=[{"left": "$", "right": "$", "display": False}],
+                buttons=["copy"],
+                latex_delimiters=answer_math_delimiters,
             )
             gr.Markdown("Vector-only Answer", elem_classes="output-box-label")
             vector_only_out = gr.Markdown(
                 elem_classes="output-box",
-                show_copy_button=True,
-                latex_delimiters=[{"left": "$", "right": "$", "display": False}],
+                buttons=["copy"],
+                latex_delimiters=answer_math_delimiters,
             )
             gr.Markdown("Graph-only Answer", elem_classes="output-box-label")
             graph_only_out = gr.Markdown(
                 elem_classes="output-box",
-                show_copy_button=True,
-                latex_delimiters=[{"left": "$", "right": "$", "display": False}],
+                buttons=["copy"],
+                latex_delimiters=answer_math_delimiters,
             )
             gr.Markdown("Graph-Vector Answer", elem_classes="output-box-label")
             graph_vector_out = gr.Markdown(
                 elem_classes="output-box",
-                show_copy_button=True,
-                latex_delimiters=[{"left": "$", "right": "$", "display": False}],
+                buttons=["copy"],
+                latex_delimiters=answer_math_delimiters,
             )
             answer_prompt_input = gr.Textbox(
                 value=prompt.answer_prompt,
                 label="Query Prompt",
-                show_copy_button=True,
+                buttons=["copy"],
                 lines=7,
             )
             keywords_extract_prompt_input = gr.Textbox(
                 value=prompt.keywords_extract_prompt,
                 label="Keywords Extraction Prompt",
-                show_copy_button=True,
+                buttons=["copy"],
                 lines=7,
             )
 
@@ -388,21 +351,36 @@ def create_rag_block():
     # FIXME: "demo" might conflict with the graph name, it should be modified.
     answers_path = os.path.join(resource_path, "demo", "questions_answers.xlsx")
     questions_path = os.path.join(resource_path, "demo", "questions.xlsx")
-    questions_template_path = os.path.join(resource_path, "demo", "questions_template.xlsx")
+    questions_template_path = resource_file("demo", "questions_template.xlsx", root=resource_path)
 
     def read_file_to_excel(file: NamedString, line_count: Optional[int] = None):
-        df = None
         if not file:
             return pd.DataFrame(), 1
-        if file.name.endswith(".xlsx"):
-            df = pd.read_excel(file.name, nrows=line_count) if file else pd.DataFrame()
-        elif file.name.endswith(".csv"):
-            df = pd.read_csv(file.name, nrows=line_count) if file else pd.DataFrame()
-        df.to_excel(questions_path, index=False)
+        extension = os.path.splitext(file.name)[1].lower()
+        if extension not in {".xlsx", ".csv"}:
+            raise gr.Error("Please upload a .xlsx or .csv file using the downloaded template.")
+        try:
+            if extension == ".xlsx":
+                df = pd.read_excel(file.name, nrows=line_count)
+            else:
+                df = pd.read_csv(file.name, nrows=line_count)
+        except Exception as exc:
+            raise gr.Error("Could not read the question file. Please upload a valid .xlsx or .csv template.") from exc
+        if len(df.columns) != len(tests_df_headers):
+            raise gr.Error(
+                f"Invalid question file: expected {len(tests_df_headers)} columns, found {len(df.columns)}. "
+                "Please use the downloaded template."
+            )
+        df.columns = tests_df_headers
+        output_dir = os.path.dirname(questions_path)
+        os.makedirs(output_dir, exist_ok=True)
+        # Stage on the same filesystem so failed writes leave the previous upload intact.
+        with TemporaryDirectory(prefix=".questions-upload-", dir=output_dir) as temp_dir:
+            staged_path = os.path.join(temp_dir, "questions.xlsx")
+            df.to_excel(staged_path, index=False)
+            os.replace(staged_path, questions_path)
         if df.empty:
             df = pd.DataFrame([[""] * len(tests_df_headers)], columns=tests_df_headers)
-        else:
-            df.columns = tests_df_headers
         # truncate the dataframe if it's too long
         if len(df) > 40:
             return df.head(40), 40
@@ -466,7 +444,7 @@ def create_rag_block():
         with gr.Column():
             questions_file = gr.File(file_types=[".xlsx", ".csv"], label="Questions File (.xlsx & csv)")
         with gr.Column():
-            test_template_file = os.path.join(resource_path, "demo", "questions_template.xlsx")
+            test_template_file = resource_file("demo", "questions_template.xlsx", root=resource_path)
             gr.File(value=test_template_file, label="Download Template File")
             answer_max_line_count = gr.Number(1, label="Max Lines To Show", minimum=1, maximum=40)
             answers_btn = gr.Button("Generate Answer (Batch)", variant="primary")

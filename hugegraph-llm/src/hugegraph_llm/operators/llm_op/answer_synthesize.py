@@ -24,6 +24,7 @@ prompt.extract_graph_prompt changes after the system loads, this does not seem t
 # pylint: disable=W0621
 
 import asyncio
+from contextlib import aclosing
 from typing import Any, AsyncGenerator, Dict, Optional, Tuple
 
 from hugegraph_llm.config import prompt
@@ -157,18 +158,27 @@ class AnswerSynthesize:
             context_str = f"{context_head_str}\n{self._context_body}\n{context_tail_str}".strip("\n")
 
             final_prompt = self._prompt_template.format(context_str=context_str, query_str=self._question)
-            # 单一 answer 路径：流式逐 token 透传到 raw_answer 通道。
-            async for token in self._llm.agenerate_streaming(prompt=final_prompt):
-                if token:
-                    yield "raw_answer", token
+            # Close the provider stream when the caller disconnects early.
+            stream = self._llm.agenerate_streaming(prompt=final_prompt)
+            try:
+                async for token in stream:
+                    if token:
+                        yield "raw_answer", token
+            finally:
+                aclose = getattr(stream, "aclose", None)
+                if callable(aclose):
+                    await aclose()
             return
 
         graph_result_context, vector_result_context = self.handle_vector_graph(context)
 
-        async for answer_type, token in self.async_streaming_generate(
-            context, context_head_str, context_tail_str, vector_result_context, graph_result_context
-        ):
-            yield answer_type, token
+        async with aclosing(
+            self.async_streaming_generate(
+                context, context_head_str, context_tail_str, vector_result_context, graph_result_context
+            )
+        ) as stream:
+            async for answer_type, token in stream:
+                yield answer_type, token
 
     async def async_generate(
         self,
@@ -299,44 +309,47 @@ class AnswerSynthesize:
 
         ops = len(async_generators)
         context["call_count"] = context.get("call_count", 0) + ops
+        if not async_generators:
+            return
 
-        # 活跃 task -> task_id；StopAsyncIteration 后立即从 active 中删除，
-        # 不再回填到 asyncio.wait()，避免已完成 task 反复被 wait 返回造成 busy loop。
-        active: Dict[asyncio.Task, int] = {
-            asyncio.create_task(anext(gen)): tid for tid, gen in enumerate(async_generators)
-        }
-
+        pending: Dict[asyncio.Task, AsyncGenerator[Tuple[int, str, str], None]] = {}
         try:
-            while active:
-                done, _ = await asyncio.wait(
-                    list(active.keys()),
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
+            for gen in async_generators:
+                pending[asyncio.create_task(anext(gen))] = gen
+
+            while pending:
+                done, _ = await asyncio.wait(pending.keys(), return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
-                    tid = active.pop(task)
+                    gen = pending.pop(task)
                     try:
-                        _task_id, target_key, token = task.result()
+                        _, target_key, token = task.result()
                     except StopAsyncIteration:
-                        # 该 generator 结束：不再 schedule 下一个 anext，active 收缩。
+                        await gen.aclose()
                         continue
+                    # Re-arm before yielding so cancellation can find every live task.
+                    pending[asyncio.create_task(anext(gen))] = gen
                     if token:
                         yield target_key, token
-                    next_task = asyncio.create_task(anext(async_generators[tid]))
-                    active[next_task] = tid
         finally:
-            # 客户端断开 / 异常退出时释放上游 LLM streaming 资源（见需求 1.3）。
-            for t in list(active.keys()):
-                if not t.done():
-                    t.cancel()
-            if active:
-                await asyncio.gather(*active.keys(), return_exceptions=True)
-            for gen in async_generators:
-                try:
-                    await gen.aclose()
-                except Exception:  # noqa: BLE001
-                    pass
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+            if pending:
+                await asyncio.gather(*pending.keys(), return_exceptions=True)
+            close_results = await asyncio.gather(*(gen.aclose() for gen in async_generators), return_exceptions=True)
+            for close_result in close_results:
+                if isinstance(close_result, BaseException) and not isinstance(close_result, asyncio.CancelledError):
+                    log.warning("Failed to close streaming generator cleanly: %s", close_result)
 
-    async def __llm_generate_with_meta_info(self, task_id: int, target_key: str, prompt: str):
-        # FIXME: Expected type 'AsyncIterable', got 'Coroutine[Any, Any, AsyncGenerator[str, None]]' instead
-        async for token in self._llm.agenerate_streaming(prompt=prompt):
-            yield task_id, target_key, token
+    async def __llm_generate_with_meta_info(
+        self, task_id: int, target_key: str, prompt: Optional[str]
+    ) -> AsyncGenerator[tuple[int, str, str], None]:
+        assert self._llm is not None, "LLM client must be initialized before streaming."
+        stream = self._llm.agenerate_streaming(prompt=prompt)
+        try:
+            async for token in stream:
+                yield task_id, target_key, token
+        finally:
+            aclose = getattr(stream, "aclose", None)
+            if callable(aclose):
+                await aclose()

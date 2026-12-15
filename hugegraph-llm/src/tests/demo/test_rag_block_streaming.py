@@ -195,4 +195,41 @@ async def test_rag_answer_streaming_switch_to_bleu_warning_visible(monkeypatch):
     # 最终答案完整（warning 不破坏 token 拼接）
     assert snapshots, "rag_answer_streaming 未 yield 任何 snapshot"
     final = snapshots[-1]
-    assert final.get("raw_answer") == "partial answer rest of answer", f"最终 raw_answer 文本不完整: {final!r}"
+    assert final[0] == "partial answer rest of answer", f"最终 raw_answer 文本不完整: {final!r}"
+
+
+@pytest.mark.asyncio
+async def test_rag_answer_streaming_closes_upstream_on_early_exit(monkeypatch):
+    from hugegraph_llm.demo.rag_demo import rag_block
+
+    closed = asyncio.Event()
+
+    class _FakeScheduler:
+        async def schedule_stream_flow(self, flow_key, **kwargs):
+            try:
+                yield ("raw_answer", "first")
+                yield ("raw_answer", "second")
+            finally:
+                closed.set()
+
+    monkeypatch.setattr(
+        rag_block.SchedulerSingleton,
+        "get_instance",
+        classmethod(lambda cls: _FakeScheduler()),
+    )
+    stream = rag_block.rag_answer_streaming(
+        text="test",
+        raw_answer=True,
+        vector_only_answer=False,
+        graph_only_answer=False,
+        graph_vector_answer=False,
+        graph_ratio=0.6,
+        rerank_method="bleu",
+        near_neighbor_first=False,
+        custom_related_information="",
+        answer_prompt="p",
+        keywords_extract_prompt="kp",
+    )
+    assert await anext(stream) == ("first", "", "", "")
+    await stream.aclose()
+    assert closed.is_set(), "upstream generator was not closed before returning"

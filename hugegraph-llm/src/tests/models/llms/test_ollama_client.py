@@ -18,58 +18,246 @@
 import asyncio
 import os
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import ollama
+import pytest
+from tenacity import RetryError, wait_none
 
 from hugegraph_llm.models.llms.ollama import OllamaClient
 
+pytestmark = pytest.mark.contract
 
-class TestOllamaClient(unittest.TestCase):
+# Minimal dict response matching the structure ollama.Client.chat() returns
+_MOCK_RESPONSE = {
+    "prompt_eval_count": 10,
+    "eval_count": 5,
+    "message": {"content": "Paris"},
+}
+
+
+class TestOllamaClientRetryPolicy(unittest.TestCase):
+    """Mock-based contract tests for the Tenacity retry policy in OllamaClient.
+
+    These tests do not require a running Ollama service.  They verify:
+      - retryable exceptions (ollama.ResponseError, httpx.ConnectError,
+        httpx.TimeoutException) trigger the configured number of attempts;
+      - non-retryable exceptions (e.g. ValueError) are NOT retried;
+      - a transient failure followed by success resolves correctly.
+    """
+
+    def setUp(self):
+        # Zero out exponential wait so retry tests complete in milliseconds.
+        # Tenacity exposes the Retrying object on the decorated function via
+        # the .retry attribute; its .wait field is mutable.
+        self._orig_generate_wait = OllamaClient.generate.retry.wait
+        self._orig_agenerate_wait = OllamaClient.agenerate.retry.wait
+        OllamaClient.generate.retry.wait = wait_none()
+        OllamaClient.agenerate.retry.wait = wait_none()
+
+    def tearDown(self):
+        OllamaClient.generate.retry.wait = self._orig_generate_wait
+        OllamaClient.agenerate.retry.wait = self._orig_agenerate_wait
+
+    # ------------------------------------------------------------------ #
+    # generate()                                                           #
+    # ------------------------------------------------------------------ #
+
+    @patch("hugegraph_llm.models.llms.ollama.ollama.Client")
+    def test_generate_returns_content_on_success(self, mock_client_class):
+        """Happy path: generate() returns the message content string."""
+        mock_client = MagicMock()
+        mock_client.chat.return_value = _MOCK_RESPONSE
+        mock_client_class.return_value = mock_client
+
+        result = OllamaClient(model="llama3").generate(prompt="hello")
+
+        self.assertEqual(result, "Paris")
+        mock_client.chat.assert_called_once()
+
+    @patch("hugegraph_llm.models.llms.ollama.ollama.Client")
+    def test_generate_retries_response_error_exhausts_all_attempts(self, mock_client_class):
+        """ollama.ResponseError is retryable; all 3 attempts are made."""
+        mock_client = MagicMock()
+        mock_client.chat.side_effect = ollama.ResponseError("model not found")
+        mock_client_class.return_value = mock_client
+
+        with self.assertRaises(RetryError):
+            OllamaClient(model="llama3").generate(prompt="hello")
+
+        self.assertEqual(mock_client.chat.call_count, 3)
+
+    @patch("hugegraph_llm.models.llms.ollama.ollama.Client")
+    def test_generate_retries_connect_error_exhausts_all_attempts(self, mock_client_class):
+        """httpx.ConnectError is retryable; all 3 attempts are made."""
+        mock_client = MagicMock()
+        mock_client.chat.side_effect = httpx.ConnectError("connection refused")
+        mock_client_class.return_value = mock_client
+
+        with self.assertRaises(RetryError):
+            OllamaClient(model="llama3").generate(prompt="hello")
+
+        self.assertEqual(mock_client.chat.call_count, 3)
+
+    @patch("hugegraph_llm.models.llms.ollama.ollama.Client")
+    def test_generate_does_not_retry_non_retriable_error(self, mock_client_class):
+        """ValueError is not in the retry predicate; only 1 attempt is made."""
+        mock_client = MagicMock()
+        mock_client.chat.side_effect = ValueError("unexpected")
+        mock_client_class.return_value = mock_client
+
+        with self.assertRaises(ValueError):
+            OllamaClient(model="llama3").generate(prompt="hello")
+
+        mock_client.chat.assert_called_once()
+
+    @patch("hugegraph_llm.models.llms.ollama.ollama.Client")
+    def test_generate_succeeds_on_second_attempt(self, mock_client_class):
+        """Transient ResponseError on attempt 1, success on attempt 2."""
+        mock_client = MagicMock()
+        mock_client.chat.side_effect = [
+            ollama.ResponseError("transient"),
+            _MOCK_RESPONSE,
+        ]
+        mock_client_class.return_value = mock_client
+
+        result = OllamaClient(model="llama3").generate(prompt="hello")
+
+        self.assertEqual(result, "Paris")
+        self.assertEqual(mock_client.chat.call_count, 2)
+
+    # ------------------------------------------------------------------ #
+    # agenerate()                                                          #
+    # ------------------------------------------------------------------ #
+
+    @patch("hugegraph_llm.models.llms.ollama.ollama.AsyncClient")
+    def test_agenerate_retries_connect_error_exhausts_all_attempts(self, mock_async_client_class):
+        """httpx.ConnectError is retryable in agenerate(); all 3 attempts made."""
+        mock_async_client = MagicMock()
+        mock_async_client.chat = AsyncMock(side_effect=httpx.ConnectError("connection refused"))
+        mock_async_client_class.return_value = mock_async_client
+
+        async def run():
+            with self.assertRaises(RetryError):
+                await OllamaClient(model="llama3").agenerate(prompt="hello")
+            self.assertEqual(mock_async_client.chat.call_count, 3)
+
+        asyncio.run(run())
+
+    @patch("hugegraph_llm.models.llms.ollama.ollama.AsyncClient")
+    def test_agenerate_retries_timeout_exception_exhausts_all_attempts(self, mock_async_client_class):
+        """httpx.TimeoutException is retryable in agenerate(); all 3 attempts made."""
+        mock_async_client = MagicMock()
+        mock_async_client.chat = AsyncMock(side_effect=httpx.TimeoutException("timed out"))
+        mock_async_client_class.return_value = mock_async_client
+
+        async def run():
+            with self.assertRaises(RetryError):
+                await OllamaClient(model="llama3").agenerate(prompt="hello")
+            self.assertEqual(mock_async_client.chat.call_count, 3)
+
+        asyncio.run(run())
+
+    @patch("hugegraph_llm.models.llms.ollama.ollama.AsyncClient")
+    def test_agenerate_does_not_retry_non_retriable_error(self, mock_async_client_class):
+        """ValueError is not retryable in agenerate(); only 1 attempt is made."""
+        mock_async_client = MagicMock()
+        mock_async_client.chat = AsyncMock(side_effect=ValueError("unexpected"))
+        mock_async_client_class.return_value = mock_async_client
+
+        async def run():
+            with self.assertRaises(ValueError):
+                await OllamaClient(model="llama3").agenerate(prompt="hello")
+            mock_async_client.chat.assert_called_once()
+
+        asyncio.run(run())
+
+    @patch("hugegraph_llm.models.llms.ollama.ollama.AsyncClient")
+    def test_agenerate_succeeds_on_second_attempt(self, mock_async_client_class):
+        """Transient ResponseError on attempt 1, success on attempt 2."""
+        mock_async_client = MagicMock()
+        mock_async_client.chat = AsyncMock(side_effect=[ollama.ResponseError("transient"), _MOCK_RESPONSE])
+        mock_async_client_class.return_value = mock_async_client
+
+        async def run():
+            result = await OllamaClient(model="llama3").agenerate(prompt="hello")
+            self.assertEqual(result, "Paris")
+            self.assertEqual(mock_async_client.chat.call_count, 2)
+
+        asyncio.run(run())
+
+
+class TestOllamaClientExternalService(unittest.TestCase):
+    """Integration tests that require a live Ollama service.
+
+    Skipped in CI via SKIP_EXTERNAL_SERVICES=true (set in conftest.py).
+    """
+
     def setUp(self):
         self.skip_external = os.getenv("SKIP_EXTERNAL_SERVICES", "false").lower() == "true"
 
-    @unittest.skipIf(os.getenv("SKIP_EXTERNAL_SERVICES", "false").lower() == "true", "Skipping external service tests")
+    @unittest.skipIf(
+        os.getenv("SKIP_EXTERNAL_SERVICES", "false").lower() == "true",
+        "Skipping external service tests",
+    )
     def test_generate(self):
         ollama_client = OllamaClient(model="llama3:8b-instruct-fp16")
         response = ollama_client.generate(prompt="What is the capital of France?")
         print(response)
 
-    @unittest.skipIf(os.getenv("SKIP_EXTERNAL_SERVICES", "false").lower() == "true", "Skipping external service tests")
+    @unittest.skipIf(
+        os.getenv("SKIP_EXTERNAL_SERVICES", "false").lower() == "true",
+        "Skipping external service tests",
+    )
     def test_stream_generate(self):
         ollama_client = OllamaClient(model="llama3:8b-instruct-fp16")
 
         def on_token_callback(chunk):
             print(chunk, end="", flush=True)
 
-        ollama_client.generate_streaming(prompt="What is the capital of France?", on_token_callback=on_token_callback)
+        ollama_client.generate_streaming(
+            prompt="What is the capital of France?",
+            on_token_callback=on_token_callback,
+        )
 
 
-class TestOllamaRetry(unittest.TestCase):
-    """Verify tenacity retry actually wraps async agenerate (regression: the
-    previous `from retry import retry` decorator did not retry async failures —
-    it only retried at coroutine *creation*, which never raised)."""
+@pytest.mark.parametrize("cancel_pending", [False, True])
+def test_async_stream_closes_provider_on_disconnect(cancel_pending):
+    async def run():
+        closed = asyncio.Event()
+        waiting = asyncio.Event()
+        callback_tokens = []
 
-    def test_agenerate_retries_three_times_on_exception(self):
+        async def provider_stream():
+            try:
+                yield {"message": {"content": "first"}}
+                waiting.set()
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
         client = OllamaClient.__new__(OllamaClient)
-        client.model = "x"
-        client.client = None
-        client.async_client = AsyncMock()
-        client.async_client.chat = AsyncMock(side_effect=RuntimeError("network fail"))
+        client.model = "llama3"
+        client.raise_on_truncation = False
+        client.async_client = MagicMock()
+        client.async_client.chat = AsyncMock(return_value=provider_stream())
+        stream = client.agenerate_streaming(prompt="test", on_token_callback=callback_tokens.append)
+        assert await anext(stream) == "first"
+        assert callback_tokens == ["first"]
+        if cancel_pending:
+            pending = asyncio.create_task(anext(stream))
+            await asyncio.wait_for(waiting.wait(), timeout=2)
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        else:
+            await stream.aclose()
+        # This must be true before loop shutdown, not just after asyncio.run().
+        assert closed.is_set()
 
-        async def _run():
-            with self.assertRaises(RuntimeError):
-                await client.agenerate(prompt="hi")
+    asyncio.run(run())
 
-        asyncio.run(_run())
-        # tenacity stop_after_attempt(3) → exactly 3 underlying calls
-        self.assertEqual(client.async_client.chat.await_count, 3)
 
-    def test_generate_retries_three_times_on_exception(self):
-        client = OllamaClient.__new__(OllamaClient)
-        client.model = "x"
-        client.async_client = None
-        client.client = MagicMock()
-        client.client.chat.side_effect = RuntimeError("network fail")
-
-        with self.assertRaises(RuntimeError):
-            client.generate(prompt="hi")
-        self.assertEqual(client.client.chat.call_count, 3)
+if __name__ == "__main__":
+    unittest.main()

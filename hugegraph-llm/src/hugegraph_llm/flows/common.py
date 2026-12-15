@@ -58,19 +58,30 @@ class BaseFlow(ABC):
         if pipeline is None:
             yield {"error": "No pipeline provided"}
             return
-        state_json = pipeline.getGParamWithNoEmpty("wkflow_state").to_json()
+        state = pipeline.getGParamWithNoEmpty("wkflow_state")
+        state_json = state.to_json()
         log.info("%s post processing success", flow_name)
 
-        # 把非 token 控制 / 元数据先发出，避免 token 流启动后这些状态被埋没。
-        if state_json.get("switch_to_bleu"):
-            yield {
-                "warning": ("Online reranker fails, automatically switches to local bleu rerank."),
-                "switch_to_bleu": True,
-            }
-
         stream_flow = state_json.get("stream_generator")
-        if stream_flow is None:
-            yield {"error": "No stream_generator found in workflow state"}
-            return
-        async for chunk in stream_flow:
-            yield chunk
+        try:
+            # Warning may be the last item a client reads, so retain cleanup
+            # ownership before yielding it.
+            if state_json.get("switch_to_bleu"):
+                yield {
+                    "warning": ("Online reranker fails, automatically switches to local bleu rerank."),
+                    "switch_to_bleu": True,
+                }
+
+            if stream_flow is None:
+                yield {"error": "No stream_generator found in workflow state"}
+                return
+            async for chunk in stream_flow:
+                yield chunk
+        finally:
+            try:
+                aclose = getattr(stream_flow, "aclose", None)
+                if callable(aclose):
+                    await aclose()
+            finally:
+                if hasattr(state, "stream_generator"):
+                    state.stream_generator = None

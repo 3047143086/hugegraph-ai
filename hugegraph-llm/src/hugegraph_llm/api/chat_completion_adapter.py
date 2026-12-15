@@ -140,8 +140,9 @@ async def rag_stream_generator(
     completion_id = _gen_completion_id()
     seen_indexes: set[int] = set()
 
+    iterator = aiter(delta_stream)
     try:
-        async for item in delta_stream:
+        async for item in iterator:
             if is_disconnected is not None:
                 try:
                     if await is_disconnected():
@@ -218,6 +219,14 @@ async def rag_stream_generator(
             yield _format_data_line(final_chunk)
         # [DONE] 哨兵在所有结束 chunk 之后。
         yield "data: [DONE]\n\n"
+    finally:
+        await _close_iterator(iterator)
+
+
+async def _close_iterator(iterator):
+    close = getattr(iterator, "aclose", None)
+    if callable(close):
+        await close()
 
 
 async def accumulate(
@@ -243,23 +252,27 @@ async def accumulate(
     """
     snapshot: Dict[str, Any] = {}
     events: list = []
-    async for item in delta_stream:
-        if isinstance(item, dict):
-            if "error" in item:
-                # 显式失败优于在解包处炸掉。
-                raise RuntimeError(str(item.get("error")))
-            # warning / metadata：累计到 __events__ 列表，让 demo 层可见。
-            events.append(dict(item))
-            snapshot["__events__"] = list(events)
-            yield dict(snapshot)
-            continue
+    iterator = aiter(delta_stream)
+    try:
+        async for item in iterator:
+            if isinstance(item, dict):
+                if "error" in item:
+                    # 显式失败优于在解包处炸掉。
+                    raise RuntimeError(str(item.get("error")))
+                # warning / metadata：累计到 __events__ 列表，让 demo 层可见。
+                events.append(dict(item))
+                snapshot["__events__"] = list(events)
+                yield dict(snapshot)
+                continue
 
-        if not (isinstance(item, tuple) and len(item) == 2):
-            # 非法形态忽略，避免 Gradio yield 阶段崩溃。
-            log.warning("accumulate ignored unexpected stream item type=%s", type(item).__name__)
-            continue
-        answer_type, token_delta = item
-        if not token_delta:
-            continue
-        snapshot[answer_type] = snapshot.get(answer_type, "") + token_delta
-        yield dict(snapshot)
+            if not (isinstance(item, tuple) and len(item) == 2):
+                # 非法形态忽略，避免 Gradio yield 阶段崩溃。
+                log.warning("accumulate ignored unexpected stream item type=%s", type(item).__name__)
+                continue
+            answer_type, token_delta = item
+            if not token_delta:
+                continue
+            snapshot[answer_type] = snapshot.get(answer_type, "") + token_delta
+            yield dict(snapshot)
+    finally:
+        await _close_iterator(iterator)

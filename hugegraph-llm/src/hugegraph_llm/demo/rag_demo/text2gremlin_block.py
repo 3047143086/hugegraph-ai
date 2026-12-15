@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Literal, Optional, Tuple
 import gradio as gr
 import pandas as pd
 
-from hugegraph_llm.config import huge_settings, prompt, resource_path
+from hugegraph_llm.config import huge_settings, prompt, resource_file, resource_path
 from hugegraph_llm.flows import FlowName
 from hugegraph_llm.flows.scheduler import SchedulerSingleton
 from hugegraph_llm.utils.embedding_utils import get_index_folder_name
@@ -69,25 +69,13 @@ class GremlinResult:
         )
 
 
-def store_schema(schema, question, gremlin_prompt):
-    if (
-        prompt.text2gql_graph_schema != schema
-        or prompt.default_question != question
-        or prompt.gremlin_generate_prompt != gremlin_prompt
-    ):
-        prompt.text2gql_graph_schema = schema
-        prompt.default_question = question
-        prompt.gremlin_generate_prompt = gremlin_prompt
-        prompt.update_yaml_file()
-
-
 def build_example_vector_index(temp_file) -> dict:
     folder_name = get_index_folder_name(huge_settings.graph_name, huge_settings.graph_space)
     index_path = os.path.join(resource_path, folder_name, "gremlin_examples")
     if not os.path.exists(index_path):
         os.makedirs(index_path)
     if temp_file is None:
-        full_path = os.path.join(resource_path, "demo", "text2gremlin.csv")
+        full_path = resource_file("demo", "text2gremlin.csv", root=resource_path)
     else:
         full_path = temp_file.name
         name, ext = os.path.splitext(temp_file.name)
@@ -127,7 +115,7 @@ def _process_schema(schema, generator, sm):
         short_schema = True
         log.info("Try to get schema from graph '%s'", schema)
         generator.import_schema(from_hugegraph=schema)
-        schema = sm.schema.getSchema()
+        schema = sm.schema.get_schema()
     else:
         try:
             schema = json.loads(schema)
@@ -245,7 +233,7 @@ def create_text2gremlin_block() -> Tuple:
     )
     with gr.Row():
         file = gr.File(
-            value=os.path.join(resource_path, "demo", "text2gremlin.csv"),
+            value=resource_file("demo", "text2gremlin.csv", root=resource_path),
             label="Upload Text-Gremlin Pairs File",
         )
         out = gr.Textbox(label="Result Message")
@@ -259,15 +247,15 @@ def create_text2gremlin_block() -> Tuple:
             input_box = gr.Textbox(
                 value=prompt.default_question,
                 label="Nature Language Query",
-                show_copy_button=True,
+                buttons=["copy"],
             )
             match = gr.Code(
                 label="Similar Template (TopN)",
                 language="javascript",
                 elem_classes="code-container-show",
             )
-            initialized_out = gr.Textbox(label="Gremlin With Template", show_copy_button=True)
-            raw_out = gr.Textbox(label="Gremlin Without Template", show_copy_button=True)
+            initialized_out = gr.Textbox(label="Gremlin With Template", buttons=["copy"])
+            raw_out = gr.Textbox(label="Gremlin Without Template", buttons=["copy"])
             tmpl_exec_out = gr.Code(
                 label="Query With Template Output",
                 language="json",
@@ -285,13 +273,13 @@ def create_text2gremlin_block() -> Tuple:
                 value=prompt.text2gql_graph_schema,
                 label="Schema",
                 lines=2,
-                show_copy_button=True,
+                buttons=["copy"],
             )
             prompt_box = gr.Textbox(
                 value=prompt.gremlin_generate_prompt,
                 label="Prompt",
                 lines=20,
-                show_copy_button=True,
+                buttons=["copy"],
             )
             btn = gr.Button("Text2Gremlin", variant="primary")
     btn.click(  # pylint: disable=no-member
@@ -316,7 +304,6 @@ def graph_rag_recall(
     topk_per_keyword: int,
     get_vertex_only: bool = False,
 ) -> dict:
-    store_schema(prompt.text2gql_graph_schema, query, gremlin_prompt)
     context = SchedulerSingleton.get_instance().schedule_flow(
         FlowName.RAG_GRAPH_ONLY,
         query=query,
@@ -341,6 +328,7 @@ def gremlin_generate_selective(
     schema_input: str,
     gremlin_prompt_input: str,
     requested_outputs: Optional[List[str]] = None,
+    graph_client_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     response_dict = SchedulerSingleton.get_instance().schedule_flow(
         FlowName.TEXT2GREMLIN,
@@ -349,6 +337,7 @@ def gremlin_generate_selective(
         schema_input,
         gremlin_prompt_input,
         requested_outputs,
+        graph_client_config,
     )
 
     return response_dict

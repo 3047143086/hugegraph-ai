@@ -16,23 +16,23 @@
 # under the License.
 
 [project]
-name = "hugegraph-python-client"
-version = "1.7.0"
+# Release version is synchronized by scripts/version.py from the root pyproject.toml.
+name = "hugegraph-python"
+version = "1.8.0"
 description = "A Python SDK for Apache HugeGraph Database."
 authors = [
     { name = "Apache HugeGraph Contributors", email = "dev@hugegraph.apache.org" },
 ]
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.9"
+requires-python = ">=3.12"
 
 dependencies = [
     # Common dependencies
-    "decorator",
-    "requests",
-    "setuptools",
-    "urllib3",
-    "rich",
+    "decorator>=5.3,<6",
+    "requests>=2.34,<3",
+    "urllib3>=2.8,<3",
+    "rich>=15,<16",
 ]
 
 [project.urls]
@@ -51,6 +51,8 @@ packages = ["src/pyhugegraph"]
 include = [
     "src/pyhugegraph",
     "README.md",
+    "API_COVERAGE.md",
+    "MIGRATION.md",
     "LICENSE",
     "NOTICE",
 ]

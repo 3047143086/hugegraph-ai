@@ -19,11 +19,13 @@
 
 import asyncio
 import json
-import os
 
 import gradio as gr
+from hugegraph_llm_sdk.schema import normalize_few_shot_schema_json, normalize_query_examples_json
 
-from hugegraph_llm.config import huge_settings, prompt, resource_path
+from hugegraph_llm.config import huge_settings, prompt, resource_file, resource_path
+from hugegraph_llm.config.paths import PACKAGED_RESOURCES
+from hugegraph_llm.document import schema_examples
 from hugegraph_llm.flows import FlowName
 from hugegraph_llm.flows.scheduler import SchedulerSingleton
 from hugegraph_llm.utils.graph_index_utils import (
@@ -44,12 +46,57 @@ from hugegraph_llm.utils.vector_index_utils import (
 )
 
 
-def store_prompt(doc, schema, example_prompt):
-    # update env variables: doc, schema and example_prompt
-    if prompt.doc_input_text != doc or prompt.graph_schema != schema or prompt.extract_graph_prompt != example_prompt:
+def _normalize_schema_generator_query_examples(examples):
+    try:
+        return normalize_query_examples_json(examples)
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
+
+
+def _validate_schema_generator_few_shot_examples(examples):
+    try:
+        return normalize_few_shot_schema_json(examples)
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
+
+
+def _persist_schema_generator_examples(query_examples, few_shot_examples):
+    validated_query_examples = _normalize_schema_generator_query_examples(query_examples)
+    validated_few_shot_examples = _validate_schema_generator_few_shot_examples(few_shot_examples)
+
+    changed = False
+    if getattr(prompt, "schema_generator_query_examples", "") != validated_query_examples:
+        prompt.schema_generator_query_examples = validated_query_examples
+        changed = True
+
+    if getattr(prompt, "schema_generator_few_shot_examples", "") != validated_few_shot_examples:
+        prompt.schema_generator_few_shot_examples = validated_few_shot_examples
+        changed = True
+
+    if changed:
+        prompt.update_yaml_file()
+
+    effective_query_examples = validated_query_examples or load_query_examples()
+    effective_few_shot_examples = validated_few_shot_examples or load_schema_fewshot_examples()
+    return effective_query_examples, effective_few_shot_examples
+
+
+def store_prompt(
+    doc,
+    schema,
+    example_prompt,
+    graph_extract_split_type="document",
+):
+    if (
+        prompt.doc_input_text != doc
+        or prompt.graph_schema != schema
+        or prompt.extract_graph_prompt != example_prompt
+        or prompt.graph_extract_split_type != graph_extract_split_type
+    ):
         prompt.doc_input_text = doc
         prompt.graph_schema = schema
         prompt.extract_graph_prompt = example_prompt
+        prompt.graph_extract_split_type = graph_extract_split_type
         prompt.update_yaml_file()
 
 
@@ -74,7 +121,7 @@ def generate_prompt_for_ui(source_text, scenario, example_name):
 def load_example_names():
     """Load all candidate examples"""
     try:
-        examples_path = os.path.join(resource_path, "prompt_examples", "prompt_examples.json")
+        examples_path = resource_file("prompt_examples", "prompt_examples.json", root=resource_path)
         with open(examples_path, "r", encoding="utf-8") as f:
             examples = json.load(f)
         return [example.get("name", "Unnamed example") for example in examples]
@@ -83,46 +130,39 @@ def load_example_names():
 
 
 def load_query_examples():
-    """Load query examples from JSON file based on the prompt language setting"""
+    """Adapt the current UI configuration to the shared example loader."""
+    language = getattr(
+        prompt,
+        "language",
+        (getattr(prompt.llm_settings, "language", "EN") if hasattr(prompt, "llm_settings") else "EN"),
+    )
     try:
-        language = getattr(
-            prompt,
-            "language",
-            (getattr(prompt.llm_settings, "language", "EN") if hasattr(prompt, "llm_settings") else "EN"),
+        return schema_examples.load_query_examples(
+            resource_path=resource_path,
+            fallback_resource_path=str(PACKAGED_RESOURCES),
+            persisted=getattr(prompt, "schema_generator_query_examples", ""),
+            language=language,
         )
-        if language.upper() == "CN":
-            examples_path = os.path.join(resource_path, "prompt_examples", "query_examples_CN.json")
-        else:
-            examples_path = os.path.join(resource_path, "prompt_examples", "query_examples.json")
-
-        with open(examples_path, "r", encoding="utf-8") as f:
-            examples = json.load(f)
-        return json.dumps(examples, indent=2, ensure_ascii=False)
-    except (FileNotFoundError, json.JSONDecodeError):
-        try:
-            examples_path = os.path.join(resource_path, "prompt_examples", "query_examples.json")
-            with open(examples_path, "r", encoding="utf-8") as f:
-                examples = json.load(f)
-            return json.dumps(examples, indent=2, ensure_ascii=False)
-        except (FileNotFoundError, json.JSONDecodeError):
-            return "[]"
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
 
 
 def load_schema_fewshot_examples():
-    """Load few-shot examples from a JSON file"""
+    """Adapt saved UI state to the shared example loader."""
     try:
-        examples_path = os.path.join(resource_path, "prompt_examples", "schema_examples.json")
-        with open(examples_path, "r", encoding="utf-8") as f:
-            examples = json.load(f)
-        return json.dumps(examples, indent=2, ensure_ascii=False)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return "[]"
+        return schema_examples.load_schema_fewshot_examples(
+            resource_path=resource_path,
+            fallback_resource_path=str(PACKAGED_RESOURCES),
+            persisted=getattr(prompt, "schema_generator_few_shot_examples", ""),
+        )
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
 
 
 def update_example_preview(example_name):
     """Update the display content based on the selected example name."""
     try:
-        examples_path = os.path.join(resource_path, "prompt_examples", "prompt_examples.json")
+        examples_path = resource_file("prompt_examples", "prompt_examples.json", root=resource_path)
         with open(examples_path, "r", encoding="utf-8") as f:
             all_examples = json.load(f)
         selected_example = next((ex for ex in all_examples if ex.get("name") == example_name), None)
@@ -200,6 +240,7 @@ def _create_prompt_helper_block(demo, input_text, info_extract_template):
 
 
 def _build_schema_and_provide_feedback(input_text, query_example, few_shot):
+    query_example, few_shot = _persist_schema_generator_examples(query_example, few_shot)
     gr.Info("Generating schema, please wait...")
     # Call the original build_schema function
     generated_schema = build_schema(input_text, query_example, few_shot)
@@ -216,7 +257,7 @@ def create_vector_graph_block():
             """## Build Vector/Graph Index & Extract Knowledge Graph
     - Docs:
         - text: Build rag index from plain text
-        - file: Upload file(s) which should be <u>TXT</u> or <u>.docx</u> (Multiple files can be selected together)
+        - file: Upload file(s) which should be <u>TXT</u>, <u>DOCX</u>, or <u>PDF</u> (Multiple files can be selected together)
     - [Schema](https://hugegraph.apache.org/docs/clients/restful-api/schema/): (Accept **2 types**)
         - User-defined Schema (JSON format, follow the [template](https://github.com/apache/hugegraph-ai/blob/aff3bbe25fa91c3414947a196131be812c20ef11/hugegraph-llm/src/hugegraph_llm/config/config_data.py#L125)
         to modify it)
@@ -234,7 +275,7 @@ def create_vector_graph_block():
                         value=prompt.doc_input_text,
                         label="Input Doc(s)",
                         lines=20,
-                        show_copy_button=True,
+                        buttons=["copy"],
                     )
                 with gr.Tab("file") as tab_upload_file:
                     input_file = gr.File(
@@ -270,6 +311,12 @@ def create_vector_graph_block():
                     graph_data_btn0 = gr.Button("Clear Graph Data", size="sm")
 
             vector_import_bt = gr.Button("Import into Vector", variant="primary")
+            graph_split_type = gr.Dropdown(
+                choices=["document", "paragraph", "sentence"],
+                value=prompt.graph_extract_split_type,
+                label="Graph Extraction Split Type",
+                info=("document keeps the current behavior; paragraph/sentence split long docs before extraction."),
+            )
             graph_extract_bt = gr.Button("Extract Graph Data (1)", variant="primary")
             graph_loading_bt = gr.Button("Load into GraphDB (2)", interactive=True)
             graph_index_rebuild_bt = gr.Button("Update Vid Embedding")
@@ -300,48 +347,99 @@ def create_vector_graph_block():
 
         vector_index_btn0.click(get_vector_index_info, outputs=out).then(
             store_prompt,
-            inputs=[input_text, input_schema, info_extract_template],
+            inputs=[
+                input_text,
+                input_schema,
+                info_extract_template,
+                graph_split_type,
+            ],
         )
         vector_index_btn1.click(clean_vector_index).then(
             store_prompt,
-            inputs=[input_text, input_schema, info_extract_template],
+            inputs=[
+                input_text,
+                input_schema,
+                info_extract_template,
+                graph_split_type,
+            ],
         )
         vector_import_bt.click(build_vector_index, inputs=[input_file, input_text], outputs=out).then(
             store_prompt,
-            inputs=[input_text, input_schema, info_extract_template],
+            inputs=[
+                input_text,
+                input_schema,
+                info_extract_template,
+                graph_split_type,
+            ],
         )
         graph_index_btn0.click(get_graph_index_info, outputs=out).then(
             store_prompt,
-            inputs=[input_text, input_schema, info_extract_template],
+            inputs=[
+                input_text,
+                input_schema,
+                info_extract_template,
+                graph_split_type,
+            ],
         )
         graph_index_btn1.click(clean_all_graph_index).then(
             store_prompt,
-            inputs=[input_text, input_schema, info_extract_template],
+            inputs=[
+                input_text,
+                input_schema,
+                info_extract_template,
+                graph_split_type,
+            ],
         )
         graph_data_btn0.click(clean_all_graph_data).then(
             store_prompt,
-            inputs=[input_text, input_schema, info_extract_template],
+            inputs=[
+                input_text,
+                input_schema,
+                info_extract_template,
+                graph_split_type,
+            ],
         )
         graph_index_rebuild_bt.click(update_vid_embedding, outputs=out).then(
             store_prompt,
-            inputs=[input_text, input_schema, info_extract_template],
+            inputs=[
+                input_text,
+                input_schema,
+                info_extract_template,
+                graph_split_type,
+            ],
         )
 
         # origin_out = gr.Textbox(visible=False)
         graph_extract_bt.click(
             extract_graph,
-            inputs=[input_file, input_text, input_schema, info_extract_template],
+            inputs=[
+                input_file,
+                input_text,
+                input_schema,
+                info_extract_template,
+                graph_split_type,
+            ],
             outputs=[out],
         ).then(
             store_prompt,
-            inputs=[input_text, input_schema, info_extract_template],
+            inputs=[
+                input_text,
+                input_schema,
+                info_extract_template,
+                graph_split_type,
+            ],
         )
 
         graph_loading_bt.click(import_graph_data, inputs=[out, input_schema], outputs=[out]).then(
             update_vid_embedding
         ).then(
             store_prompt,
-            inputs=[input_text, input_schema, info_extract_template],
+            inputs=[
+                input_text,
+                input_schema,
+                info_extract_template,
+                graph_split_type,
+            ],
         )
 
         # TODO: we should store the examples after the user changed them.
@@ -355,26 +453,25 @@ def create_vector_graph_block():
                 input_text,
                 input_schema,
                 info_extract_template,
-            ],  # TODO: Store the updated examples
+                graph_split_type,
+            ],  # Persist the updated schema-generator examples
         )
 
-        def on_tab_select(input_f, input_t, evt: gr.SelectData):
-            print(f"You selected {evt.value} at {evt.index} from {evt.target}")
-            if evt.value == "file":
-                return input_f, ""
-            if evt.value == "text":
-                return [], input_t
-            return [], ""
-
+        # Clear the inactive input synchronously in the browser. A backend
+        # callback can return after a later tab switch and erase newer input.
         tab_upload_file.select(
-            fn=on_tab_select,
+            fn=None,
             inputs=[input_file, input_text],
             outputs=[input_file, input_text],
+            js="(files, _text) => [files, '']",
+            queue=False,
         )
         tab_upload_text.select(
-            fn=on_tab_select,
+            fn=None,
             inputs=[input_file, input_text],
             outputs=[input_file, input_text],
+            js="(_files, text) => [[], text]",
+            queue=False,
         )
 
     return input_text, input_schema, info_extract_template

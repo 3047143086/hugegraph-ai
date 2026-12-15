@@ -19,7 +19,12 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import openai
+import pytest
+
 from hugegraph_llm.models.llms.openai import OpenAIClient
+
+pytestmark = pytest.mark.contract
 
 
 class TestOpenAIClient(unittest.TestCase):
@@ -49,7 +54,7 @@ class TestOpenAIClient(unittest.TestCase):
         mock_openai_class.return_value = mock_client
 
         # Test the method
-        openai_client = OpenAIClient(model_name="gpt-3.5-turbo")
+        openai_client = OpenAIClient(api_key="test-key", model_name="gpt-3.5-turbo")
         response = openai_client.generate(prompt="What is the capital of France?")
 
         # Verify the response
@@ -59,7 +64,7 @@ class TestOpenAIClient(unittest.TestCase):
         # Verify the API was called with correct parameters
         mock_client.chat.completions.create.assert_called_once_with(
             model="gpt-3.5-turbo",
-            temperature=0.01,
+            temperature=openai.NOT_GIVEN,
             max_tokens=8092,
             messages=[{"role": "user", "content": "What is the capital of France?"}],
         )
@@ -73,7 +78,7 @@ class TestOpenAIClient(unittest.TestCase):
         mock_openai_class.return_value = mock_client
 
         # Test the method
-        openai_client = OpenAIClient(model_name="gpt-3.5-turbo")
+        openai_client = OpenAIClient(api_key="test-key", model_name="gpt-3.5-turbo")
         messages = [
             {"role": "system", "content": "You are a helpful assistant."},
             {"role": "user", "content": "What is the capital of France?"},
@@ -87,7 +92,7 @@ class TestOpenAIClient(unittest.TestCase):
         # Verify the API was called with correct parameters
         mock_client.chat.completions.create.assert_called_once_with(
             model="gpt-3.5-turbo",
-            temperature=0.01,
+            temperature=openai.NOT_GIVEN,
             max_tokens=8092,
             messages=messages,
         )
@@ -104,9 +109,21 @@ class TestOpenAIClient(unittest.TestCase):
         mock_openai_class.return_value = mock_client
 
         # Test the method
-        openai_client = OpenAIClient(model_name="gpt-3.5-turbo")
+        openai_client = OpenAIClient(api_key="test-key", model_name="gpt-3.5-turbo")
 
         with self.assertRaisesRegex(RuntimeError, "Empty choices in LLM response"):
+            openai_client.generate(prompt="What is the capital of France?")
+
+    @patch("hugegraph_llm.models.llms.openai.OpenAI")
+    def test_generate_malformed_sdk_response_raises_attribute_error(self, mock_openai_class):
+        """Test malformed SDK responses surface the missing contract."""
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = object()
+        mock_openai_class.return_value = mock_client
+
+        openai_client = OpenAIClient(api_key="test-key", model_name="gpt-3.5-turbo")
+
+        with self.assertRaises(AttributeError):
             openai_client.generate(prompt="What is the capital of France?")
 
     @patch("hugegraph_llm.models.llms.openai.AsyncOpenAI")
@@ -118,7 +135,7 @@ class TestOpenAIClient(unittest.TestCase):
         mock_async_openai_class.return_value = mock_async_client
 
         # Test the method
-        openai_client = OpenAIClient(model_name="gpt-3.5-turbo")
+        openai_client = OpenAIClient(api_key="test-key", model_name="gpt-3.5-turbo")
 
         async def run_async_test():
             response = await openai_client.agenerate(prompt="What is the capital of France?")
@@ -128,7 +145,7 @@ class TestOpenAIClient(unittest.TestCase):
             # Verify the API was called with correct parameters
             mock_async_client.chat.completions.create.assert_called_once_with(
                 model="gpt-3.5-turbo",
-                temperature=0.01,
+                temperature=openai.NOT_GIVEN,
                 max_tokens=8092,
                 messages=[{"role": "user", "content": "What is the capital of France?"}],
             )
@@ -147,7 +164,7 @@ class TestOpenAIClient(unittest.TestCase):
         mock_async_openai_class.return_value = mock_async_client
 
         # Test the method
-        openai_client = OpenAIClient(model_name="gpt-3.5-turbo")
+        openai_client = OpenAIClient(api_key="test-key", model_name="gpt-3.5-turbo")
 
         async def run_async_test():
             with self.assertRaisesRegex(RuntimeError, "Empty choices in LLM response"):
@@ -164,7 +181,7 @@ class TestOpenAIClient(unittest.TestCase):
         mock_openai_class.return_value = mock_client
 
         # Test the method
-        openai_client = OpenAIClient(model_name="gpt-3.5-turbo")
+        openai_client = OpenAIClient(api_key="test-key", model_name="gpt-3.5-turbo")
         collected_tokens = []
 
         def on_token_callback(chunk):
@@ -184,7 +201,7 @@ class TestOpenAIClient(unittest.TestCase):
         # Verify the API was called with correct parameters
         mock_client.chat.completions.create.assert_called_once_with(
             model="gpt-3.5-turbo",
-            temperature=0.01,
+            temperature=openai.NOT_GIVEN,
             max_tokens=8092,
             messages=[{"role": "user", "content": "What is the capital of France?"}],
             stream=True,
@@ -205,7 +222,7 @@ class TestOpenAIClient(unittest.TestCase):
         mock_async_openai_class.return_value = mock_async_client
 
         # Test the method
-        openai_client = OpenAIClient(model_name="gpt-3.5-turbo")
+        openai_client = OpenAIClient(api_key="test-key", model_name="gpt-3.5-turbo")
 
         async def run_async_streaming_test():
             collected_tokens = []
@@ -227,7 +244,7 @@ class TestOpenAIClient(unittest.TestCase):
             # Verify the API was called with correct parameters
             mock_async_client.chat.completions.create.assert_called_once_with(
                 model="gpt-3.5-turbo",
-                temperature=0.01,
+                temperature=openai.NOT_GIVEN,
                 max_tokens=8092,
                 messages=[{"role": "user", "content": "What is the capital of France?"}],
                 stream=True,
@@ -238,7 +255,7 @@ class TestOpenAIClient(unittest.TestCase):
     @patch("hugegraph_llm.models.llms.openai.OpenAI")
     def test_generate_authentication_error(self, mock_openai_class):
         """Test generate method with authentication error."""
-        # Setup mock client to raise OpenAI 的认证错误
+        # Set up the mock client to raise an OpenAI authentication error.
         from openai import AuthenticationError
 
         mock_client = MagicMock()
@@ -255,9 +272,9 @@ class TestOpenAIClient(unittest.TestCase):
         mock_openai_class.return_value = mock_client
 
         # Test the method
-        openai_client = OpenAIClient(model_name="gpt-3.5-turbo")
+        openai_client = OpenAIClient(api_key="test-key", model_name="gpt-3.5-turbo")
 
-        # 调用后应返回认证失败的错误消息
+        # The call should return an authentication failure message.
         result = openai_client.generate(prompt="What is the capital of France?")
         self.assertEqual(result, "Error: The provided OpenAI API key is invalid")
 
@@ -270,7 +287,7 @@ class TestOpenAIClient(unittest.TestCase):
         mock_encoding_for_model.return_value = mock_encoding
 
         # Test the method
-        openai_client = OpenAIClient(model_name="gpt-3.5-turbo")
+        openai_client = OpenAIClient(api_key="test-key", model_name="gpt-3.5-turbo")
         token_count = openai_client.num_tokens_from_string("Hello, world!")
 
         # Verify the response
@@ -283,14 +300,14 @@ class TestOpenAIClient(unittest.TestCase):
 
     def test_max_allowed_token_length(self):
         """Test max_allowed_token_length method."""
-        openai_client = OpenAIClient(model_name="gpt-3.5-turbo")
+        openai_client = OpenAIClient(api_key="test-key", model_name="gpt-3.5-turbo")
         max_tokens = openai_client.max_allowed_token_length()
         self.assertIsInstance(max_tokens, int)
         self.assertEqual(max_tokens, 8192)
 
     def test_get_llm_type(self):
         """Test get_llm_type method."""
-        openai_client = OpenAIClient()
+        openai_client = OpenAIClient(api_key="test-key")
         llm_type = openai_client.get_llm_type()
         self.assertEqual(llm_type, "openai")
 

@@ -16,7 +16,7 @@
 - [x] **核对 [pyproject.toml](../../hugegraph-llm/pyproject.toml) 现状**已完成
 - [x] **依赖声明策略（2026-05-29 用户决策回滚 P1-T1 的"显式声明"做法）**：`fastapi` / `uvicorn` / `httpx` / `tenacity` 不在 `dependencies` 中显式声明，由 `gradio` / `litellm` 等已声明依赖传递引入；`[project.optional-dependencies] dev` 段与 `[tool.pytest.ini_options] asyncio_mode = "auto"` 也不再写入。代码层 `import fastapi / httpx / tenacity` 正常工作，测试用例显式标 `@pytest.mark.asyncio` 故无需 auto 模式
 - [x] **`retry` 包保留** [pyproject.toml:50](../../hugegraph-llm/pyproject.toml#L50)：用户决策保留（包冗余但不影响功能；[ollama.py:23](../../hugegraph-llm/src/hugegraph_llm/models/llms/ollama.py#L23) 已切 tenacity）
-- [x] **pycgraph 版本统一 = 3.2.4**：`dependencies` ([pyproject.toml:65](../../hugegraph-llm/pyproject.toml#L65)) 与 `[tool.uv.sources] tag = "v3.2.4"` ([pyproject.toml:100](../../hugegraph-llm/pyproject.toml#L100)) 一致，与 P1-T0 spike 实测版本对齐
+- [x] **pycgraph 版本记录**：P1-T0 的历史 spike 使用 3.2.4；合并上游后依赖统一以 [pyproject.toml](../../hugegraph-llm/pyproject.toml) 为准，目前为 3.2.2。两者的历史实测结果不要混用。
 - [x] ~~若 P1-T0 spike 选方案 a，在此处一并锁定 pycgraph 下限版本~~ — spike 已选方案 b，无需锁定下限
 
 ### P1-T2：消除嵌套事件循环

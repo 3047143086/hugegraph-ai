@@ -70,7 +70,8 @@ class UseTimeMiddleware(BaseHTTPMiddleware):
         finally:
             _trace_id_var.reset(token)
 
-        process_time = (time.perf_counter() - start_time) * 1000  # ms
+        elapsed_ms = (time.perf_counter() - start_time) * 1000
+        process_time = elapsed_ms
         unit = "ms"
         if process_time > 1000:
             process_time /= 1000
@@ -81,9 +82,8 @@ class UseTimeMiddleware(BaseHTTPMiddleware):
         # contract); only stamp it when the route hasn't already.
         response.headers.setdefault("X-Trace-Id", trace_id)
         log.info(
-            "Request process time: %.2f %s, code=%d, trace_id=%s",
-            process_time,
-            unit,
+            "Request process time: %.2f ms, code=%d, trace_id=%s",
+            elapsed_ms,
             response.status_code,
             trace_id,
         )
@@ -91,7 +91,7 @@ class UseTimeMiddleware(BaseHTTPMiddleware):
             "%s - Args: %s, IP: %s, URL: %s",
             request.method,
             request.query_params,
-            request.client.host if request.client else "-",
+            request.client.host if request.client else None,
             request.url,
         )
         return response

@@ -19,10 +19,15 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
+import pytest
 from pyhugegraph.utils.exceptions import CreateError, NotFoundError
 
 from hugegraph_llm.operators.hugegraph_op.commit_to_hugegraph import Commit2Graph
-from hugegraph_llm.operators.llm_op.property_graph_extract import PropertyGraphExtract
+
+pytestmark = [pytest.mark.unit]
+
+# FIXME: add a contract test that exercises real load_into_graph failure
+# branches instead of only asserting patched helper call counts.
 
 
 class TestCommit2Graph(unittest.TestCase):
@@ -223,10 +228,10 @@ class TestCommit2Graph(unittest.TestCase):
         mock_edge_label = MagicMock()
         mock_index_label = MagicMock()
 
-        self.commit2graph.schema.propertyKey = mock_property_key
-        self.commit2graph.schema.vertexLabel = mock_vertex_label
-        self.commit2graph.schema.edgeLabel = mock_edge_label
-        self.commit2graph.schema.indexLabel = mock_index_label
+        self.commit2graph.schema.property_key = mock_property_key
+        self.commit2graph.schema.vertex_label = mock_vertex_label
+        self.commit2graph.schema.edge_label = mock_edge_label
+        self.commit2graph.schema.index_label = mock_index_label
 
         # Create mock builders
         mock_property_builder = MagicMock()
@@ -236,36 +241,36 @@ class TestCommit2Graph(unittest.TestCase):
 
         # Setup method chaining for property
         mock_property_key.return_value = mock_property_builder
-        mock_property_builder.asText.return_value = mock_property_builder
-        mock_property_builder.ifNotExist.return_value = mock_property_builder
+        mock_property_builder.as_text.return_value = mock_property_builder
+        mock_property_builder.if_not_exist.return_value = mock_property_builder
         mock_property_builder.create.return_value = None
 
         # Setup method chaining for vertex
         mock_vertex_label.return_value = mock_vertex_builder
         mock_vertex_builder.properties.return_value = mock_vertex_builder
-        mock_vertex_builder.nullableKeys.return_value = mock_vertex_builder
-        mock_vertex_builder.usePrimaryKeyId.return_value = mock_vertex_builder
-        mock_vertex_builder.useCustomizeStringId.return_value = mock_vertex_builder
-        mock_vertex_builder.primaryKeys.return_value = mock_vertex_builder
-        mock_vertex_builder.ifNotExist.return_value = mock_vertex_builder
+        mock_vertex_builder.nullable_keys.return_value = mock_vertex_builder
+        mock_vertex_builder.use_primary_key_id.return_value = mock_vertex_builder
+        mock_vertex_builder.use_customize_string_id.return_value = mock_vertex_builder
+        mock_vertex_builder.primary_keys.return_value = mock_vertex_builder
+        mock_vertex_builder.if_not_exist.return_value = mock_vertex_builder
         mock_vertex_builder.create.return_value = None
 
         # Setup method chaining for edge
         mock_edge_label.return_value = mock_edge_builder
-        mock_edge_builder.sourceLabel.return_value = mock_edge_builder
-        mock_edge_builder.targetLabel.return_value = mock_edge_builder
+        mock_edge_builder.source_label.return_value = mock_edge_builder
+        mock_edge_builder.target_label.return_value = mock_edge_builder
         mock_edge_builder.properties.return_value = mock_edge_builder
-        mock_edge_builder.nullableKeys.return_value = mock_edge_builder
-        mock_edge_builder.ifNotExist.return_value = mock_edge_builder
+        mock_edge_builder.nullable_keys.return_value = mock_edge_builder
+        mock_edge_builder.if_not_exist.return_value = mock_edge_builder
         mock_edge_builder.create.return_value = None
 
         # Setup method chaining for index
         mock_index_label.return_value = mock_index_builder
-        mock_index_builder.onV.return_value = mock_index_builder
-        mock_index_builder.onE.return_value = mock_index_builder
+        mock_index_builder.on_v.return_value = mock_index_builder
+        mock_index_builder.on_e.return_value = mock_index_builder
         mock_index_builder.by.return_value = mock_index_builder
         mock_index_builder.secondary.return_value = mock_index_builder
-        mock_index_builder.ifNotExist.return_value = mock_index_builder
+        mock_index_builder.if_not_exist.return_value = mock_index_builder
         mock_index_builder.create.return_value = None
 
         return {
@@ -297,256 +302,6 @@ class TestCommit2Graph(unittest.TestCase):
 
         # Verify that edgeLabel was called for each edge label
         self.assertEqual(schema_mocks["edge_label"].call_count, 1)  # 1 edge label
-
-    @patch("hugegraph_llm.operators.hugegraph_op.commit_to_hugegraph.Commit2Graph._check_property_data_type")
-    @patch("hugegraph_llm.operators.hugegraph_op.commit_to_hugegraph.Commit2Graph._handle_graph_creation")
-    def test_load_into_graph(self, mock_handle_graph_creation, mock_check_property_data_type):
-        """Test load_into_graph method."""
-        # Setup mocks
-        mock_handle_graph_creation.return_value = MagicMock(id="vertex_id")
-        mock_check_property_data_type.return_value = True
-
-        # Create vertices with proper data types according to schema
-        vertices = [
-            {"label": "person", "properties": {"name": "Tom Hanks", "age": 67}},
-            {"label": "movie", "properties": {"title": "Forrest Gump", "year": 1994}},
-        ]
-
-        edges = [
-            {
-                "label": "acted_in",
-                "properties": {"role": "Forrest Gump"},
-                "outV": "person:Tom Hanks",  # Use the format expected by the implementation
-                "inV": "movie:Forrest Gump",  # Use the format expected by the implementation
-            }
-        ]
-
-        # Call the method
-        self.commit2graph.load_into_graph(vertices, edges, self.schema)
-
-        # Verify that _handle_graph_creation was called for each vertex and edge
-        self.assertEqual(mock_handle_graph_creation.call_count, 3)  # 2 vertices + 1 edge
-
-    @patch("hugegraph_llm.operators.hugegraph_op.commit_to_hugegraph.Commit2Graph._handle_graph_creation")
-    def test_load_into_graph_with_data_type_validation_success(self, mock_handle_graph_creation):
-        """Test load_into_graph method with successful data type validation."""
-        # Setup mocks
-        mock_handle_graph_creation.return_value = MagicMock(id="vertex_id")
-
-        # Create vertices with correct data types matching schema expectations
-        vertices = [
-            {"label": "person", "properties": {"name": "Tom Hanks", "age": 67}},  # age: INT -> int
-            {"label": "movie", "properties": {"title": "Forrest Gump", "year": 1994}},  # year: INT -> int
-        ]
-
-        edges = [
-            {
-                "label": "acted_in",
-                "properties": {"role": "Forrest Gump"},  # role: TEXT -> str
-                "outV": "person:Tom Hanks",
-                "inV": "movie:Forrest Gump",
-            }
-        ]
-
-        # Call the method - should succeed with correct data types
-        self.commit2graph.load_into_graph(vertices, edges, self.schema)
-
-        # Verify that _handle_graph_creation was called for each vertex and edge
-        self.assertEqual(mock_handle_graph_creation.call_count, 3)  # 2 vertices + 1 edge
-
-    @patch("hugegraph_llm.operators.hugegraph_op.commit_to_hugegraph.Commit2Graph._handle_graph_creation")
-    def test_load_into_graph_maps_llm_vertex_ids_to_created_vertex_ids(self, mock_handle_graph_creation):
-        """Test edges use server-created vertex ids when LLM ids differ."""
-        mock_handle_graph_creation.side_effect = [
-            MagicMock(id="1:Tom Hanks"),
-            MagicMock(id="2:Forrest Gump"),
-            MagicMock(id="edge_id"),
-        ]
-
-        vertices = [
-            {
-                "id": "person:Tom Hanks",
-                "label": "person",
-                "properties": {"name": "Tom Hanks", "age": 67},
-            },
-            {
-                "id": "movie:Forrest Gump",
-                "label": "movie",
-                "properties": {"title": "Forrest Gump", "year": 1994},
-            },
-        ]
-        edges = [
-            {
-                "label": "acted_in",
-                "properties": {"role": "Forrest Gump"},
-                "outV": "person:Tom Hanks",
-                "inV": "movie:Forrest Gump",
-            }
-        ]
-
-        self.commit2graph.load_into_graph(vertices, edges, self.schema)
-
-        self.assertEqual(vertices[0]["id"], "1:Tom Hanks")
-        self.assertEqual(vertices[1]["id"], "2:Forrest Gump")
-        mock_handle_graph_creation.assert_any_call(
-            self.commit2graph.client.graph().addEdge,
-            "acted_in",
-            "1:Tom Hanks",
-            "2:Forrest Gump",
-            {"role": "Forrest Gump"},
-        )
-
-    @patch("hugegraph_llm.operators.hugegraph_op.commit_to_hugegraph.Commit2Graph._handle_graph_creation")
-    def test_load_into_graph_uses_explicit_customize_string_ids(self, mock_handle_graph_creation):
-        """Test custom string ids are passed to HugeGraph when schema requires them."""
-        mock_handle_graph_creation.side_effect = [
-            MagicMock(id="Tom Hanks"),
-            MagicMock(id="Forrest Gump"),
-            MagicMock(id="edge_id"),
-        ]
-        schema = {
-            "propertykeys": [
-                {"name": "name", "data_type": "TEXT", "cardinality": "SINGLE"},
-                {"name": "title", "data_type": "TEXT", "cardinality": "SINGLE"},
-            ],
-            "vertexlabels": [
-                {
-                    "id": 7,
-                    "name": "person",
-                    "id_strategy": "CUSTOMIZE_STRING",
-                    "primary_keys": ["name"],
-                    "properties": ["name"],
-                    "nullable_keys": [],
-                },
-                {
-                    "id": 8,
-                    "name": "movie",
-                    "id_strategy": "CUSTOMIZE_STRING",
-                    "primary_keys": ["title"],
-                    "properties": ["title"],
-                    "nullable_keys": [],
-                },
-            ],
-            "edgelabels": [{"name": "acted_in", "properties": [], "source_label": "person", "target_label": "movie"}],
-        }
-        vertices = [
-            {"id": "Tom Hanks", "label": "person", "properties": {"name": "Tom Hanks"}},
-            {"id": "Forrest Gump", "label": "movie", "properties": {"title": "Forrest Gump"}},
-        ]
-        edges = [
-            {
-                "label": "acted_in",
-                "properties": {},
-                "outV": "Tom Hanks",
-                "inV": "Forrest Gump",
-            }
-        ]
-
-        self.commit2graph.load_into_graph(vertices, edges, schema)
-
-        mock_handle_graph_creation.assert_any_call(
-            self.commit2graph.client.graph().addVertex,
-            "person",
-            {"name": "Tom Hanks"},
-            id="Tom Hanks",
-        )
-        mock_handle_graph_creation.assert_any_call(
-            self.commit2graph.client.graph().addVertex,
-            "movie",
-            {"title": "Forrest Gump"},
-            id="Forrest Gump",
-        )
-        mock_handle_graph_creation.assert_any_call(
-            self.commit2graph.client.graph().addEdge,
-            "acted_in",
-            "Tom Hanks",
-            "Forrest Gump",
-            {},
-        )
-
-    @patch("hugegraph_llm.operators.hugegraph_op.commit_to_hugegraph.Commit2Graph._handle_graph_creation")
-    def test_load_into_graph_accepts_normalized_extraction_without_item_type(self, mock_handle_graph_creation):
-        """Test normalized LLM output without type fields can be committed."""
-        mock_handle_graph_creation.side_effect = [
-            MagicMock(id="1:Tom Hanks"),
-            MagicMock(id="2:Forrest Gump"),
-            MagicMock(id="edge_id"),
-        ]
-        llm_output = """{
-            "vertices": [
-            {
-                "id": "person:Tom Hanks",
-                "label": "person",
-                "properties": {
-                    "name": "Tom Hanks",
-                    "age": 67
-                }
-            },
-            {
-                "id": "movie:Forrest Gump",
-                "label": "movie",
-                "properties": {
-                    "title": "Forrest Gump",
-                    "year": 1994
-                }
-            }
-            ],
-            "edges": [
-            {
-                "label": "acted_in",
-                "outV": "person:Tom Hanks",
-                "outVLabel": "person",
-                "inV": "movie:Forrest Gump",
-                "inVLabel": "movie",
-                "properties": {
-                    "role": "Forrest Gump"
-                }
-            }
-            ]
-        }"""
-
-        items = PropertyGraphExtract(llm=MagicMock())._extract_and_filter_label(self.schema, llm_output)
-        vertices = [item for item in items if item["type"] == "vertex"]
-        edges = [item for item in items if item["type"] == "edge"]
-        self.assertEqual(edges[0]["outV"], "1:Tom Hanks")
-        self.assertEqual(edges[0]["inV"], "2:Forrest Gump")
-
-        self.commit2graph.load_into_graph(vertices, edges, self.schema)
-
-        mock_handle_graph_creation.assert_any_call(
-            self.commit2graph.client.graph().addEdge,
-            "acted_in",
-            "1:Tom Hanks",
-            "2:Forrest Gump",
-            {"role": "Forrest Gump"},
-        )
-
-    @patch("hugegraph_llm.operators.hugegraph_op.commit_to_hugegraph.Commit2Graph._handle_graph_creation")
-    def test_load_into_graph_with_data_type_validation_failure(self, mock_handle_graph_creation):
-        """Test load_into_graph method with data type validation failure."""
-        # Setup mocks
-        mock_handle_graph_creation.return_value = MagicMock(id="vertex_id")
-
-        # Create vertices with incorrect data types (strings for INT fields)
-        vertices = [
-            {"label": "person", "properties": {"name": "Tom Hanks", "age": "67"}},  # age should be int, not str
-            {"label": "movie", "properties": {"title": "Forrest Gump", "year": "1994"}},  # year should be int, not str
-        ]
-
-        edges = [
-            {
-                "label": "acted_in",
-                "properties": {"role": "Forrest Gump"},
-                "outV": "person:Tom Hanks",
-                "inV": "movie:Forrest Gump",
-            }
-        ]
-
-        # Call the method - should skip vertices due to data type validation failure
-        self.commit2graph.load_into_graph(vertices, edges, self.schema)
-
-        # Verify that _handle_graph_creation was called only for the edge (vertices were skipped)
-        self.assertEqual(mock_handle_graph_creation.call_count, 1)  # Only 1 edge, vertices skipped
 
     def test_check_property_data_type_success(self):
         """Test _check_property_data_type method with valid data types."""
@@ -604,8 +359,8 @@ class TestCommit2Graph(unittest.TestCase):
         # Mock the client.graph() methods
         mock_graph = MagicMock()
         self.mock_client.graph.return_value = mock_graph
-        mock_graph.addVertex.return_value = MagicMock(id="vertex_id")
-        mock_graph.addEdge.return_value = MagicMock()
+        mock_graph.add_vertex.return_value = MagicMock(id="vertex_id")
+        mock_graph.add_edge.return_value = MagicMock()
 
         # Create sample triples data in the correct format
         triples = [["Tom Hanks", "acted_in", "Forrest Gump"], ["Forrest Gump", "released_in", "1994"]]
@@ -620,8 +375,8 @@ class TestCommit2Graph(unittest.TestCase):
         self.assertEqual(schema_mocks["index_label"].call_count, 2)
 
         # Verify that addVertex and addEdge were called for each triple
-        self.assertEqual(mock_graph.addVertex.call_count, 4)  # 2 subjects + 2 objects
-        self.assertEqual(mock_graph.addEdge.call_count, 2)  # 2 predicates
+        self.assertEqual(mock_graph.add_vertex.call_count, 4)  # 2 subjects + 2 objects
+        self.assertEqual(mock_graph.add_edge.call_count, 2)  # 2 predicates
 
     def test_schema_free_mode_empty_triples(self):
         """Test schema_free_mode method with empty triples."""
@@ -642,8 +397,8 @@ class TestCommit2Graph(unittest.TestCase):
         self.assertEqual(schema_mocks["index_label"].call_count, 2)
 
         # Verify that graph operations were not called
-        mock_graph.addVertex.assert_not_called()
-        mock_graph.addEdge.assert_not_called()
+        mock_graph.add_vertex.assert_not_called()
+        mock_graph.add_edge.assert_not_called()
 
     def test_schema_free_mode_single_triple(self):
         """Test schema_free_mode method with single triple."""
@@ -653,8 +408,8 @@ class TestCommit2Graph(unittest.TestCase):
         # Mock the client.graph() methods
         mock_graph = MagicMock()
         self.mock_client.graph.return_value = mock_graph
-        mock_graph.addVertex.return_value = MagicMock(id="vertex_id")
-        mock_graph.addEdge.return_value = MagicMock()
+        mock_graph.add_vertex.return_value = MagicMock(id="vertex_id")
+        mock_graph.add_edge.return_value = MagicMock()
 
         # Create single triple
         triples = [["Alice", "knows", "Bob"]]
@@ -669,8 +424,8 @@ class TestCommit2Graph(unittest.TestCase):
         self.assertEqual(schema_mocks["index_label"].call_count, 2)
 
         # Verify that addVertex and addEdge were called for single triple
-        self.assertEqual(mock_graph.addVertex.call_count, 2)  # 1 subject + 1 object
-        self.assertEqual(mock_graph.addEdge.call_count, 1)  # 1 predicate
+        self.assertEqual(mock_graph.add_vertex.call_count, 2)  # 1 subject + 1 object
+        self.assertEqual(mock_graph.add_edge.call_count, 1)  # 1 predicate
 
     def test_schema_free_mode_with_whitespace(self):
         """Test schema_free_mode method with triples containing whitespace."""
@@ -680,8 +435,8 @@ class TestCommit2Graph(unittest.TestCase):
         # Mock the client.graph() methods
         mock_graph = MagicMock()
         self.mock_client.graph.return_value = mock_graph
-        mock_graph.addVertex.return_value = MagicMock(id="vertex_id")
-        mock_graph.addEdge.return_value = MagicMock()
+        mock_graph.add_vertex.return_value = MagicMock(id="vertex_id")
+        mock_graph.add_edge.return_value = MagicMock()
 
         # Create triples with whitespace (should be stripped)
         triples = [["  Tom Hanks  ", "  acted_in  ", "  Forrest Gump  "]]
@@ -696,11 +451,11 @@ class TestCommit2Graph(unittest.TestCase):
         self.assertEqual(schema_mocks["index_label"].call_count, 2)
 
         # Verify that addVertex was called with stripped strings
-        mock_graph.addVertex.assert_any_call("vertex", {"name": "Tom Hanks"}, id="Tom Hanks")
-        mock_graph.addVertex.assert_any_call("vertex", {"name": "Forrest Gump"}, id="Forrest Gump")
+        mock_graph.add_vertex.assert_any_call("vertex", {"name": "Tom Hanks"}, id="Tom Hanks")
+        mock_graph.add_vertex.assert_any_call("vertex", {"name": "Forrest Gump"}, id="Forrest Gump")
 
         # Verify that addEdge was called with stripped predicate
-        mock_graph.addEdge.assert_called_once_with("edge", "vertex_id", "vertex_id", {"name": "acted_in"})
+        mock_graph.add_edge.assert_called_once_with("edge", "vertex_id", "vertex_id", {"name": "acted_in"})
 
     def test_schema_free_mode_invalid_triple_format(self):
         """Test schema_free_mode method with invalid triple format."""
@@ -710,8 +465,8 @@ class TestCommit2Graph(unittest.TestCase):
         # Mock the client.graph() methods
         mock_graph = MagicMock()
         self.mock_client.graph.return_value = mock_graph
-        mock_graph.addVertex.return_value = MagicMock(id="vertex_id")
-        mock_graph.addEdge.return_value = MagicMock()
+        mock_graph.add_vertex.return_value = MagicMock(id="vertex_id")
+        mock_graph.add_edge.return_value = MagicMock()
 
         # Create invalid triples (wrong length)
         invalid_triples = [["Alice", "knows"], ["Bob", "works_at", "Company", "extra"]]

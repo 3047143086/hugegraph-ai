@@ -18,9 +18,12 @@
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from fastapi import FastAPI
 
 from hugegraph_llm.middleware.middleware import UseTimeMiddleware
+
+pytestmark = pytest.mark.unit
 
 
 class TestUseTimeMiddlewareInit(unittest.TestCase):
@@ -83,16 +86,16 @@ class TestUseTimeMiddlewareDispatch(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.mock_response.headers["X-Trace-Id"]), 32)
 
         # Verify log.info was called with the correct arguments
-        # Phase 3 P3-T3: format string now carries unit (%s) and trace_id (%s).
+        # Preserve upstream milliseconds and attach the request trace id.
         process_time_logs = [
             call_args
             for call_args in mock_log.info.call_args_list
-            if call_args.args and call_args.args[0] == "Request process time: %.2f %s, code=%d, trace_id=%s"
+            if call_args.args and call_args.args[0] == "Request process time: %.2f ms, code=%d, trace_id=%s"
         ]
         self.assertEqual(len(process_time_logs), 1)
-        self.assertEqual(process_time_logs[0].args[1:4], (500.0, "ms", 200))
+        self.assertEqual(process_time_logs[0].args[1:3], (500.0, 200))
         # trace_id matches the one stamped on the response header.
-        self.assertEqual(process_time_logs[0].args[4], self.mock_response.headers["X-Trace-Id"])
+        self.assertEqual(process_time_logs[0].args[3], self.mock_response.headers["X-Trace-Id"])
 
         mock_log.info.assert_any_call(
             "%s - Args: %s, IP: %s, URL: %s", "GET", {}, "127.0.0.1", "http://localhost:8000/api"
@@ -100,6 +103,32 @@ class TestUseTimeMiddlewareDispatch(unittest.IsolatedAsyncioTestCase):
 
         # Verify the result is the response
         self.assertEqual(result, self.mock_response)
+
+    @patch("time.perf_counter")
+    @patch("hugegraph_llm.middleware.middleware.log")
+    async def test_dispatch_logs_milliseconds_for_slow_requests(self, mock_log, mock_time):
+        mock_time.side_effect = [100.0, 102.5]
+
+        await self.middleware.dispatch(self.mock_request, self.mock_call_next)
+
+        self.assertEqual(self.mock_response.headers["X-Process-Time"], "2.50 s")
+        mock_log.info.assert_any_call(
+            "Request process time: %.2f ms, code=%d, trace_id=%s",
+            2500.0,
+            200,
+            self.mock_response.headers["X-Trace-Id"],
+        )
+
+    @patch("time.perf_counter")
+    @patch("hugegraph_llm.middleware.middleware.log")
+    async def test_dispatch_handles_request_without_client(self, mock_log, mock_time):
+        mock_time.side_effect = [100.0, 100.5]
+        self.mock_request.client = None
+
+        result = await self.middleware.dispatch(self.mock_request, self.mock_call_next)
+
+        self.assertEqual(result, self.mock_response)
+        mock_log.info.assert_any_call("%s - Args: %s, IP: %s, URL: %s", "GET", {}, None, "http://localhost:8000/api")
 
 
 if __name__ == "__main__":

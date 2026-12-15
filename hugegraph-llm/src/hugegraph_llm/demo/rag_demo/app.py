@@ -16,7 +16,9 @@
 # under the License.
 
 import argparse
+import ipaddress
 import os
+from importlib.metadata import version as distribution_version
 
 import gradio as gr
 import uvicorn
@@ -24,8 +26,10 @@ from fastapi import APIRouter, Depends, FastAPI
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from hugegraph_llm.api.admin_api import admin_http_api
+from hugegraph_llm.api.graph_extract_api import graph_extract_http_api
 from hugegraph_llm.api.rag_api import rag_http_api
-from hugegraph_llm.config import admin_settings, huge_settings, prompt
+from hugegraph_llm.api.thin_api import thin_router
+from hugegraph_llm.config import admin_settings, huge_settings, prompt, runtime_config_lock
 from hugegraph_llm.demo.rag_demo.admin_block import create_admin_block, log_stream
 from hugegraph_llm.demo.rag_demo.configs_block import (
     apply_embedding_config,
@@ -57,19 +61,26 @@ def authenticate(credentials: HTTPAuthorizationCredentials = Depends(sec)):
 
         raise HTTPException(
             status_code=401,
-            detail=f"Invalid token {credentials.credentials}, please contact the admin",
+            detail="Invalid authentication token, please contact the admin",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+
+def create_api_router() -> tuple[APIRouter, bool]:
+    """Build the production API router, including its authentication boundary."""
+    auth_enabled = admin_settings.is_login_enabled()
+    log.info("(Status) Authentication is %s now.", "enabled" if auth_enabled else "disabled")
+    api_router = APIRouter(dependencies=[Depends(authenticate)] if auth_enabled else [])
+    api_router.include_router(thin_router)
+    return api_router, auth_enabled
 
 
 # pylint: disable=C0301
 def init_rag_ui() -> gr.Interface:
     with gr.Blocks(
-        theme="default",
         title="HugeGraph RAG Platform",
-        css=CSS,
     ) as hugegraph_llm_ui:
-        gr.HTML(value=get_header_with_language_indicator(prompt.llm_settings.language))
+        gr.HTML(value=get_header_with_language_indicator(prompt.llm_settings.language), padding=True)
 
         """
         TODO: leave a general idea of the unresolved part
@@ -111,27 +122,27 @@ def init_rag_ui() -> gr.Interface:
             create_admin_block()
 
         def refresh_ui_config_prompt() -> tuple:
-            # we can use its __init__() for in-place reload
-            # settings.from_env()
-            huge_settings.__init__()  # type: ignore[misc] # pylint: disable=C2801
-            prompt.ensure_yaml_file_exists()
-            return (
-                huge_settings.graph_url,
-                huge_settings.graph_name,
-                huge_settings.graph_user,
-                huge_settings.graph_pwd,
-                huge_settings.graph_space,
-                prompt.doc_input_text,
-                prompt.graph_schema,
-                prompt.extract_graph_prompt,
-                prompt.default_question,
-                prompt.answer_prompt,
-                prompt.keywords_extract_prompt,
-                prompt.custom_rerank_info,
-                prompt.default_question,
-                huge_settings.graph_name,
-                prompt.gremlin_generate_prompt,
-            )
+            # Reload and read the UI snapshot under the same lock as graph writes.
+            with runtime_config_lock:
+                huge_settings.__init__()  # type: ignore[misc] # pylint: disable=C2801
+                prompt.ensure_yaml_file_exists()
+                return (
+                    huge_settings.graph_url,
+                    huge_settings.graph_name,
+                    huge_settings.graph_user,
+                    huge_settings.graph_pwd,
+                    huge_settings.graph_space,
+                    prompt.doc_input_text,
+                    prompt.graph_schema,
+                    prompt.extract_graph_prompt,
+                    prompt.default_question,
+                    prompt.answer_prompt,
+                    prompt.keywords_extract_prompt,
+                    prompt.custom_rerank_info,
+                    prompt.default_question,
+                    huge_settings.graph_name,
+                    prompt.gremlin_generate_prompt,
+                )
 
         hugegraph_llm_ui.load(  # pylint: disable=E1101
             fn=refresh_ui_config_prompt,
@@ -158,18 +169,11 @@ def init_rag_ui() -> gr.Interface:
 
 
 def create_app():
-    app = FastAPI(lifespan=lifespan)
-    # Phase 3 P3-T3: register the trace_id / process-time middleware so async
-    # routes have a stable trace_id ContextVar across sync / async / SSE modes
-    # and StreamingResponse passes through untouched (BaseHTTPMiddleware does
-    # NOT consume the body of StreamingResponse).
+    app = FastAPI(lifespan=lifespan, version=distribution_version("hugegraph-llm"))
+    # Preserve tracing for sync, async, and SSE routes.
     app.add_middleware(UseTimeMiddleware)
-    # we don't need to manually check the env now
-    # settings.check_env()
-    prompt.update_yaml_file()
-    auth_enabled = admin_settings.enable_login.lower() == "true"
-    log.info("(Status) Authentication is %s now.", "enabled" if auth_enabled else "disabled")
-    api_auth = APIRouter(dependencies=[Depends(authenticate)] if auth_enabled else [])
+    # Mounted prompts are read at startup; only explicit UI saves write them.
+    api_auth, auth_enabled = create_api_router()
 
     hugegraph_llm = init_rag_ui()
 
@@ -184,6 +188,7 @@ def create_app():
         gremlin_generate_selective,
     )
     admin_http_api(api_auth, log_stream)
+    graph_extract_http_api(api_auth)
 
     app.include_router(api_auth)
     # Mount Gradio inside FastAPI
@@ -192,17 +197,39 @@ def create_app():
         app,
         hugegraph_llm,
         path="/",
+        theme="default",
+        css=CSS,
         auth=("rag", admin_settings.user_token) if auth_enabled else None,
     )
 
     return app
 
 
-if __name__ == "__main__":
+def is_loopback_host(host: str) -> bool:
+    normalized_host = host.strip()
+    if normalized_host.lower() == "localhost":
+        return True
+
+    try:
+        return ipaddress.ip_address(normalized_host).is_loopback
+    except ValueError:
+        return False
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--host", type=str, default="0.0.0.0", help="host")
+    parser.add_argument("--host", type=str, default="127.0.0.1", help="host")
     parser.add_argument("--port", type=int, default=8001, help="port")
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def run_server(args: argparse.Namespace) -> None:
+    if not is_loopback_host(args.host):
+        log.warning(
+            "SECURITY WARNING: The HugeGraph RAG HTTP API has no unified authentication. "
+            "Binding to a non-loopback host can expose it to other machines. Configure reverse proxy authentication, "
+            "a firewall, or a trusted network before continuing."
+        )
 
     uvicorn.run(
         "hugegraph_llm.demo.rag_demo.app:create_app",
@@ -211,3 +238,11 @@ if __name__ == "__main__":
         factory=True,
         reload=os.getenv("HG_DEV_RELOAD") == "1",
     )
+
+
+def main(argv: list[str] | None = None) -> None:
+    run_server(parse_args(argv))
+
+
+if __name__ == "__main__":
+    main()

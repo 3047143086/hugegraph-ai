@@ -23,14 +23,26 @@ from hugegraph_llm.config import huge_settings
 
 
 class SchemaManager:
-    def __init__(self, graph_name: str):
+    def __init__(self, graph_name: str, *, connection: Optional[Dict[str, Any]] = None):
         self.graph_name = graph_name
+        # Apply a request-scoped connection as a complete unit (omitted fields stay as
+        # given) so it cannot fall back to global huge_settings per-field.
+        if connection is not None:
+            url = connection.get("url")
+            user = connection.get("user")
+            pwd = connection.get("pwd")
+            graphspace = connection.get("graphspace")
+        else:
+            url = huge_settings.graph_url
+            user = huge_settings.graph_user
+            pwd = huge_settings.graph_pwd
+            graphspace = huge_settings.graph_space
         self.client = PyHugeClient(
-            url=huge_settings.graph_url,
+            url=url,
             graph=self.graph_name,
-            user=huge_settings.graph_user,
-            pwd=huge_settings.graph_pwd,
-            graphspace=huge_settings.graph_space,
+            user=user,
+            pwd=pwd,
+            graphspace=graphspace,
         )
         self.schema = self.client.schema()
 
@@ -59,10 +71,12 @@ class SchemaManager:
         if context is None:
             context = {}
         try:
-            schema = self.schema.getSchema()
+            schema = self.schema.get_schema()
         except RequestException as e:
             raise ValueError(f"Failed to connect to HugeGraph to get schema '{self.graph_name}': {e}") from e
-        if not schema["vertexlabels"] and not schema["edgelabels"]:
+        if not isinstance(schema, dict):
+            raise ValueError(f"Cannot get {self.graph_name}'s schema from HugeGraph!")
+        if not schema.get("vertexlabels") and not schema.get("edgelabels"):
             raise ValueError(f"Cannot get {self.graph_name}'s schema from HugeGraph!")
 
         context.update({"schema": schema})
