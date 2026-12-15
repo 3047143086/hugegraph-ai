@@ -91,6 +91,7 @@ hugegraph-llm/src/hugegraph_llm/
 from fastapi.responses import StreamingResponse
 import json
 
+
 @router.post("/rag/stream")
 async def rag_answer_stream_api(req: RAGRequest, request: Request):
     async def event_generator():
@@ -105,7 +106,9 @@ async def rag_answer_stream_api(req: RAGRequest, request: Request):
                 include_role = index not in first_chunks_emitted
                 first_chunks_emitted.add(index)
                 chunk = to_chat_completion_stream_chunk(
-                    token=token_delta, index=index, role="assistant" if include_role else None,
+                    token=token_delta,
+                    index=index,
+                    role="assistant" if include_role else None,
                 )
                 yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
             for index in first_chunks_emitted:
@@ -143,7 +146,7 @@ async def rag_answer_stream_api(req: RAGRequest, request: Request):
 def to_chat_completion_stream_chunk(
     token: Optional[str],
     index: int,
-    role: Optional[str] = None,        # 仅首 chunk 传 "assistant"
+    role: Optional[str] = None,  # 仅首 chunk 传 "assistant"
     finish_reason: Optional[str] = None,  # 仅结束 chunk 传 "stop"
     completion_id: Optional[str] = None,  # 同一次响应内所有 chunk 共用
 ) -> Dict[str, Any]:
@@ -295,6 +298,7 @@ async def async_streaming_generate(...) -> AsyncGenerator[Tuple[str, str], None]
 from contextlib import asynccontextmanager
 import httpx
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.http_client = httpx.AsyncClient(
@@ -329,6 +333,7 @@ class AsyncHugeGraphAdapter:
     统一 asyncio.to_thread 包装 PyHugeClient 的同步调用边界化。
     所有方法都走 await asyncio.to_thread(...)，事件循环不被独占。
     """
+
     def __init__(self, client_factory):
         # client_factory: () -> PyHugeClient（lazy 构造，避免 __init__ 触发 IO）
         self._factory = client_factory
@@ -418,6 +423,7 @@ grep 在「async 函数嵌套定义」「跨文件 helper 间接调 requests」�
   - hugegraph_llm/demo/rag_demo/configs_block.py    # Gradio UI 配置块,非请求路径
   - hugegraph_llm/config/huge_config.py             # 启动期一次性调用
 """
+
 import ast, sys
 from pathlib import Path
 
@@ -426,28 +432,37 @@ EXEMPT = {
     "hugegraph-llm/src/hugegraph_llm/config/huge_config.py",
 }
 
+
 class AsyncRequestsChecker(ast.NodeVisitor):
-    def __init__(self, file): self.file, self.errs, self.depth = file, [], 0
+    def __init__(self, file):
+        self.file, self.errs, self.depth = file, [], 0
+
     def visit_AsyncFunctionDef(self, node):
         self.depth += 1
         self.generic_visit(node)
         self.depth -= 1
+
     def visit_Call(self, node):
         if self.depth > 0:
             # requests.xxx(...) 或 requests.Session().xxx
             target = node.func
-            while isinstance(target, ast.Attribute): target = target.value
+            while isinstance(target, ast.Attribute):
+                target = target.value
             if isinstance(target, ast.Name) and target.id == "requests":
                 self.errs.append((node.lineno, ast.unparse(node.func)))
         self.generic_visit(node)
 
+
 def check(path: Path) -> int:
-    if any(str(path).replace("\\", "/").endswith(e) for e in EXEMPT): return 0
+    if any(str(path).replace("\\", "/").endswith(e) for e in EXEMPT):
+        return 0
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    chk = AsyncRequestsChecker(str(path)); chk.visit(tree)
+    chk = AsyncRequestsChecker(str(path))
+    chk.visit(tree)
     for ln, call in chk.errs:
         print(f"{path}:{ln}: async 函数内禁止调用 {call}")
     return len(chk.errs)
+
 
 if __name__ == "__main__":
     root = Path("hugegraph-llm/src/hugegraph_llm")
@@ -511,6 +526,7 @@ asyncio_mode = "auto"
 import pytest
 from httpx import AsyncClient, ASGITransport
 
+
 @pytest.mark.asyncio
 async def test_rag_stream_basic(app):
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -542,9 +558,9 @@ async def rag_answer_api(req: RAGRequest):  # def → async def
     # 已替换的 async IO 直接 await；未替换的走 to_thread
     return await rag_answer_async(...)
 
+
 @router.post("/rag/graph")
-async def graph_rag_recall_api(req: GraphRAGRequest):
-    ...
+async def graph_rag_recall_api(req: GraphRAGRequest): ...
 ```
 
 **前置条件**：Phase 2 必须完成（请求路径上 `requests.*` 已替换为 `httpx`），否则改 `async def` 后内部仍有阻塞 IO 调用，事件循环被独占，性能反而退化。
