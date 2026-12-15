@@ -17,8 +17,11 @@
 
 # pylint: disable=protected-access,no-member
 
+import json
 import unittest
 from unittest.mock import MagicMock, patch
+
+import httpx
 
 from hugegraph_llm.models.embeddings.base import BaseEmbedding
 from hugegraph_llm.operators.common_op.merge_dedup_rerank import (
@@ -427,11 +430,14 @@ class TestMergeDedupRerankRun(BaseMergeDedupRerankTest):
         )
 
         # Missing query, empty vector_result, and duplicate-collapsed graph_result (1 unique < top_n=2)
-        with patch("requests.post") as mock_post:
-            mock_resp = MagicMock()
-            mock_resp.json.return_value = {"results": [{"index": 0}]}
-            mock_post.return_value = mock_resp
+        requests = []
 
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(200, json={"results": [{"index": 0}]})
+
+        client = httpx.Client(transport=httpx.MockTransport(respond))
+        with patch("httpx.Client", return_value=client):
             result = merger.run(
                 {
                     "vector_search": True,
@@ -443,9 +449,12 @@ class TestMergeDedupRerankRun(BaseMergeDedupRerankTest):
 
         self.assertEqual(result["vector_result"], [])
         self.assertEqual(result["graph_result"], ["only_one"])
-        mock_post.assert_called_once()
-        self.assertEqual(mock_post.call_args.kwargs["json"]["top_n"], 1)
-        self.assertEqual(mock_post.call_args.kwargs["json"]["query"], " extra")
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0].method, "POST")
+        payload = json.loads(requests[0].content)
+        self.assertEqual(payload["top_n"], 1)
+        self.assertEqual(payload["query"], " extra")
+        self.assertEqual(payload["documents"], ["only_one"])
 
     def test_rerank_with_vertex_degree_missing_or_unindexed_entries(self):
         """near_neighbor_first handles None knowledge_with_degree and entries absent from vertex_degree_list."""
@@ -484,11 +493,14 @@ class TestMergeDedupRerankRun(BaseMergeDedupRerankTest):
         mock_rerankers_class.return_value = mock_rerankers_instance
 
         merger = MergeDedupRerank(self.mock_embedding, method="reranker", near_neighbor_first=True)
-        with patch("requests.post") as mock_post:
-            mock_resp = MagicMock()
-            mock_resp.json.return_value = {"results": [{"index": 1}, {"index": 0}]}
-            mock_post.return_value = mock_resp
+        requests = []
 
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(200, json={"results": [{"index": 1}, {"index": 0}]})
+
+        client = httpx.Client(transport=httpx.MockTransport(respond))
+        with patch("httpx.Client", return_value=client):
             reranked = merger._rerank_with_vertex_degree(
                 self.query,
                 ["res_a", "res_b"],
@@ -498,7 +510,43 @@ class TestMergeDedupRerankRun(BaseMergeDedupRerankTest):
             )
 
         self.assertEqual(reranked, ["res_b", "res_a"])
-        mock_post.assert_called_once()
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0].method, "POST")
+        payload = json.loads(requests[0].content)
+        self.assertEqual(payload["documents"], ["v_a", "v_b"])
+        self.assertEqual(payload["top_n"], 2)
+        self.assertEqual(payload["query"], self.query)
+        self.assertFalse(merger.switch_to_bleu)
+
+    @patch("hugegraph_llm.operators.common_op.merge_dedup_rerank.llm_settings")
+    @patch("hugegraph_llm.operators.common_op.merge_dedup_rerank.Rerankers")
+    def test_reranker_http_status_error_propagates_or_reports_fallback(self, mock_rerankers_class, mock_llm_settings):
+        """HTTP failures propagate normally or explicitly activate the vertex BLEU fallback."""
+        from hugegraph_llm.models.rerankers.cohere import CohereReranker
+
+        mock_llm_settings.reranker_type = "cohere"
+        reranker = CohereReranker(api_key="test-key", base_url="https://example.com/rerank", model="test")
+        mock_rerankers_class.return_value.get_reranker.return_value = reranker
+        merger = MergeDedupRerank(self.mock_embedding, method="reranker", near_neighbor_first=True)
+
+        def make_client():
+            return httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(503)))
+
+        clients = [make_client(), make_client()]
+        with patch("httpx.Client", side_effect=clients):
+            with self.assertRaises(httpx.HTTPStatusError):
+                merger._dedup_and_rerank(self.query, ["result"], 1)
+            result = merger._rerank_with_vertex_degree(
+                self.query,
+                ["res_a", "res_b"],
+                2,
+                [["v_a", "v_b"]],
+                {"res_a": ["v_a"], "res_b": ["v_b"]},
+            )
+
+        self.assertCountEqual(result, ["res_a", "res_b"])
+        self.assertEqual(merger.method, "bleu")
+        self.assertTrue(merger.switch_to_bleu)
 
 
 if __name__ == "__main__":
